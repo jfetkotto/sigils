@@ -45,7 +45,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version: 1.26.x
+          go-version: stable
           check-latest: true
       - name: Validate GoReleaser config and cross-compile
         uses: goreleaser/goreleaser-action@v6
