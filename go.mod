@@ -9,9 +9,14 @@ require (
 	github.com/tliron/glsp v0.2.2
 )
 
+require golang.org/x/net v0.62.0 // indirect
+
 require (
 	github.com/aymanbagabas/go-osc52/v2 v2.0.1 // indirect
-	github.com/gorilla/websocket v1.5.3 // indirect
+	// Pinned past v1.5.3 to pick up the GO-2026-6278 fix (no tagged release yet).
+	// Unused at runtime: only glsp/server imports it, and sigils serves over stdio.
+	// Drop this pin once a tagged release contains the fix.
+	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4 // indirect
 	github.com/iancoleman/strcase v0.3.0 // indirect
 	github.com/lucasb-eyer/go-colorful v1.2.0 // indirect
 	github.com/mattn/go-isatty v0.0.20 // indirect
