@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // buildBinary compiles the sigils binary once per test run so the end-to-end
@@ -789,5 +791,29 @@ func TestExitWithoutShutdownYieldsNonZeroExitCode(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		_ = cmd.Process.Kill()
 		t.Fatalf("process did not exit within 5s after exit notification\nstderr:\n%s", stderr.String())
+	}
+}
+
+func TestInitSubcommandWritesAConfig(t *testing.T) {
+	bin := buildBinary(t)
+	dir := t.TempDir()
+	out, err := exec.Command(bin, "init", "-filelist", "files.f", dir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("sigils init: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, ".sigils.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct{ Filelists []string }
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Filelists) != 1 || cfg.Filelists[0] != "files.f" {
+		t.Fatalf("got %+v", cfg)
+	}
+	// A second run refuses to overwrite.
+	if out, err := exec.Command(bin, "init", dir).CombinedOutput(); err == nil || !strings.Contains(string(out), "already exists") {
+		t.Fatalf("second run: %v %s", err, out)
 	}
 }

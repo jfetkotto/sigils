@@ -26,6 +26,8 @@ Produces a `sigils` binary that speaks LSP over stdio.
 
 ## Configuration
 
+`sigils init [dir]` writes a `.sigils.yaml` for you (in `dir`, default the current directory). Replace the `path/to/filelist.f` placeholder with your top-level filelist (or pass `-filelist path`, repeatable, to name it up front). It will not overwrite an existing file without `-force`, and `-print` shows the file instead of writing it.
+
 A `.sigils.yaml` file at the workspace root marks the root (the same way `.git` does) and names one or more top-level filelists:
 
 ```yaml
