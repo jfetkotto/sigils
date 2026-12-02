@@ -7,6 +7,7 @@ require (
 	github.com/jfetkotto/svparse/v2 v2.0.0-alpha.3
 	github.com/tliron/commonlog v0.2.8
 	github.com/tliron/glsp v0.2.2
+	go.yaml.in/yaml/v3 v3.0.6
 )
 
 require (

@@ -23,7 +23,7 @@ func newTestServer() *Server {
 
 func TestInitializeFindsWorkspaceRootAndConfig(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte(`{"filelists":["products/Spu/SpuTO1/abc/top.f"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte("filelists: [products/Spu/SpuTO1/abc/top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	nested := filepath.Join(root, "ip", "Spu")
@@ -73,7 +73,7 @@ func TestInitializeFindsWorkspaceRootAndConfig(t *testing.T) {
 }
 
 func TestInitializeToleratesMissingWorkspaceRoot(t *testing.T) {
-	dir := t.TempDir() // no .sigils.json anywhere above this
+	dir := t.TempDir() // no .sigils.yaml anywhere above this
 	s := newTestServer()
 	params := &protocol.InitializeParams{
 		WorkspaceFolders: []protocol.WorkspaceFolder{{URI: "file://" + dir}},
@@ -435,7 +435,7 @@ func TestTextDocumentDefinitionFollowsLiveEditsOverDisk(t *testing.T) {
 
 func TestInitializeWithFilelistConfigIndexesWorkspaceInBackground(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte(`{"filelists":["top.f"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte("filelists: [top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "top.f"), []byte("leaf.sv\n"), 0o644); err != nil {

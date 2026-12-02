@@ -47,7 +47,7 @@ const defaultSemanticFullDelay = 2 * time.Second
 // scheduleSemantic arranges for the semantic diagnostics to be recomputed
 // once the index has been quiet for semanticDebounce. It is a no-op before
 // Initialize (no client to publish to) and when the workspace turned semantic
-// diagnostics off in .sigils.json.
+// diagnostics off in .sigils.yaml.
 func (s *Server) scheduleSemantic() {
 	if s.getNotify() == nil {
 		return
