@@ -6,13 +6,18 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported minor, and whatever is newest.
+        go-version: ["1.26.x", "stable"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           # go.mod's "go 1.26" resolves to 1.26.0, whose stdlib has known
-          # vulnerabilities; always take the latest 1.26 patch release.
-          go-version: 1.26.x
+          # vulnerabilities, so use the latest patch of each line instead.
+          go-version: ${{ matrix.go-version }}
           check-latest: true
       - run: go build ./...
       - run: go vet ./...
