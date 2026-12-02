@@ -2,7 +2,7 @@ package initcmd
 
 import (
 	"bytes"
-	"encoding/json"
+	"go.yaml.in/yaml/v3"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +68,7 @@ func TestInitWritesAConfigTheServerAccepts(t *testing.T) {
 
 func TestInitDoesNotOverwriteWithoutForce(t *testing.T) {
 	dir := t.TempDir()
-	write(t, dir, workspace.ConfigFileName, `{"filelists": ["mine.f"]}`)
+	write(t, dir, workspace.ConfigFileName, "filelists: [mine.f]\n")
 	code, _, errOut := run(dir)
 	if code != 1 || !strings.Contains(errOut, "already exists") {
 		t.Fatalf("exit %d: %s", code, errOut)
@@ -91,7 +91,7 @@ func TestInitFilelistFlagAndPrint(t *testing.T) {
 		t.Fatal(code)
 	}
 	var got file
-	if err := json.Unmarshal([]byte(out), &got); err != nil {
+	if err := yaml.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Join(got.Filelists, ",") != "a/b.f,c.f" {

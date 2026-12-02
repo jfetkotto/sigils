@@ -1,4 +1,4 @@
-// Package initcmd implements "sigils init": it writes a .sigils.json for a
+// Package initcmd implements "sigils init": it writes a .sigils.yaml for a
 // workspace that spells out every option the server reads, with the lint rules
 // at their default levels and a placeholder for the filelist, so the file is a
 // complete starting point to edit rather than something to write from the docs.
@@ -6,7 +6,6 @@ package initcmd
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,25 +15,26 @@ import (
 	"strings"
 
 	"github.com/jfetkotto/svparse/v2/lint"
+	"go.yaml.in/yaml/v3"
 
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
-// file is the layout of the generated .sigils.json. It lists every field
+// file is the layout of the generated .sigils.yaml. It lists every field
 // workspace.Config reads, without omitting the empty ones, which is what makes
 // the file worth generating.
 type file struct {
-	Filelists           []string `json:"filelists"`
-	SemanticDiagnostics bool     `json:"semanticDiagnostics"`
-	SemanticTokens      bool     `json:"semanticTokens"`
-	SemanticNavigation  bool     `json:"semanticNavigation"`
-	Lint                lintPart `json:"lint"`
+	Filelists           []string `yaml:"filelists"`
+	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
+	SemanticTokens      bool     `yaml:"semanticTokens"`
+	SemanticNavigation  bool     `yaml:"semanticNavigation"`
+	Lint                lintPart `yaml:"lint"`
 }
 
 type lintPart struct {
-	Enabled bool              `json:"enabled"`
-	Rules   map[string]string `json:"rules"`
-	Ignore  []string          `json:"ignore"`
+	Enabled bool              `yaml:"enabled"`
+	Rules   map[string]string `yaml:"rules"`
+	Ignore  []string          `yaml:"ignore"`
 }
 
 // PlaceholderFilelist stands in for the filelist until the user names theirs.
@@ -127,10 +127,12 @@ func Render(filelists []string) ([]byte, error) {
 		Lint:                lintPart{Enabled: true, Rules: rules, Ignore: []string{}},
 	}
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
+	enc := yaml.NewEncoder(&buf)
+	enc.SetIndent(2)
 	if err := enc.Encode(f); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

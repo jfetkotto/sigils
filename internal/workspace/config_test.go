@@ -8,7 +8,7 @@ import (
 
 func TestLoadConfig(t *testing.T) {
 	root := t.TempDir()
-	contents := `{"filelists": ["products/Spu/SpuTO1/abc/top.f"]}`
+	contents := "filelists:\n  - products/Spu/SpuTO1/abc/top.f\n"
 	if err := os.WriteFile(filepath.Join(root, ConfigFileName), []byte(contents), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -34,14 +34,14 @@ func TestLoadConfigMissingFileIsNotAnError(t *testing.T) {
 	}
 }
 
-func TestLoadConfigInvalidJSON(t *testing.T) {
+func TestLoadConfigInvalidYAML(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, ConfigFileName), []byte("not json"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ConfigFileName), []byte("filelists: [unclosed"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	if _, err := LoadConfig(root); err == nil {
-		t.Fatalf("expected an error for invalid JSON")
+		t.Fatalf("expected an error for invalid YAML")
 	}
 }
 
@@ -50,7 +50,7 @@ func TestSemanticDiagnosticsDefaultOnAndCanBeDisabled(t *testing.T) {
 		t.Fatal("semantic diagnostics should default to on")
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte(`{"semanticDiagnostics": false}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte("semanticDiagnostics: false\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	cfg, err := LoadConfig(dir)

@@ -1,8 +1,8 @@
 package workspace
 
 import (
-	"encoding/json"
 	"errors"
+	"go.yaml.in/yaml/v3"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -11,21 +11,21 @@ import (
 // ConfigFileName is checked in at the workspace root and names the
 // product-specific filelist entry points. Its presence there also doubles
 // as the workspace-root marker FindRoot looks for -- see root.go.
-const ConfigFileName = ".sigils.json"
+const ConfigFileName = ".sigils.yaml"
 
-// Config is the on-disk shape of .sigils.json.
+// Config is the on-disk shape of .sigils.yaml.
 type Config struct {
 	// Filelists is one or more top-level filelist paths, relative to the
 	// workspace root, each a recursive filelist-of-filelists entry point
 	// (e.g. "products/Spu/SpuTO1/abc/top.f"). See Discoverer for how
 	// they get resolved.
-	Filelists []string `json:"filelists"`
+	Filelists []string `yaml:"filelists"`
 
 	// SemanticDiagnostics turns the semantic checks (unresolved names,
 	// illegal assignments, duplicate definitions and so on) on or off. They
 	// are on unless this is false: a workspace whose dependencies are not all
 	// in the index may prefer the syntax errors alone.
-	SemanticDiagnostics *bool `json:"semanticDiagnostics,omitempty"`
+	SemanticDiagnostics *bool `yaml:"semanticDiagnostics,omitempty"`
 
 	// SemanticNavigation makes go-to-definition and find-references answer
 	// from svparse's semantic model (scopes, imports, instance ports and
@@ -33,26 +33,26 @@ type Config struct {
 	// answer where the model has none. Off unless true: the lexical lookup
 	// works on any text, including a file that is mid-edit, while the model
 	// only resolves what parses.
-	SemanticNavigation *bool `json:"semanticNavigation,omitempty"`
+	SemanticNavigation *bool `yaml:"semanticNavigation,omitempty"`
 
 	// SemanticTokens turns semantic highlighting on or off. It is on unless
 	// this is false.
-	SemanticTokens *bool `json:"semanticTokens,omitempty"`
+	SemanticTokens *bool `yaml:"semanticTokens,omitempty"`
 
 	// Lint tunes the lint rules, which run with the semantic diagnostics
 	// (so they stop with them). Absent, every rule runs at its default
 	// severity.
-	Lint *LintSettings `json:"lint,omitempty"`
+	Lint *LintSettings `yaml:"lint,omitempty"`
 }
 
-// LintSettings is the "lint" section of .sigils.json. Rules maps a rule name
+// LintSettings is the "lint" section of .sigils.yaml. Rules maps a rule name
 // to "error", "warning", "info", "hint" or "off"; Ignore lists globs of files
 // whose findings are dropped. The names are svparse's (`svparse lint
 // --list-rules`).
 type LintSettings struct {
-	Enabled *bool             `json:"enabled,omitempty"`
-	Rules   map[string]string `json:"rules,omitempty"`
-	Ignore  []string          `json:"ignore,omitempty"`
+	Enabled *bool             `yaml:"enabled,omitempty"`
+	Rules   map[string]string `yaml:"rules,omitempty"`
+	Ignore  []string          `yaml:"ignore,omitempty"`
 }
 
 // SemanticNavigationEnabled reports whether definition and references use the
@@ -76,7 +76,7 @@ func (c Config) SemanticDiagnosticsEnabled() bool {
 	return c.SemanticDiagnostics == nil || *c.SemanticDiagnostics
 }
 
-// LoadConfig reads .sigils.json from root. A missing config file is not an
+// LoadConfig reads .sigils.yaml from root. A missing config file is not an
 // error -- it yields a zero-value Config (no filelists configured), since
 // the server should still run without one.
 func LoadConfig(root string) (Config, error) {
@@ -89,7 +89,7 @@ func LoadConfig(root string) (Config, error) {
 	}
 
 	var cfg Config
-	if err := json.Unmarshal(data, &cfg); err != nil {
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, err
 	}
 	return cfg, nil
