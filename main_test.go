@@ -167,7 +167,7 @@ func TestEndToEndLifecycle(t *testing.T) {
 	bin := buildBinary(t)
 
 	workspaceRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.json"), []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.yaml"), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rootURI := "file://" + workspaceRoot
@@ -500,7 +500,7 @@ func TestEndToEndFilelistWorkspaceWithInclude(t *testing.T) {
 	bin := buildBinary(t)
 
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, ".sigils.json"), []byte(`{"filelists": ["top.f"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".sigils.yaml"), []byte("filelists: [top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(root, "common"), 0o755); err != nil {
@@ -643,7 +643,7 @@ func TestEndToEndDiagnostics(t *testing.T) {
 	bin := buildBinary(t)
 
 	workspaceRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.json"), []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.yaml"), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rootURI := "file://" + workspaceRoot

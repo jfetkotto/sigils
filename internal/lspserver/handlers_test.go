@@ -73,7 +73,7 @@ func TestInitializeFindsWorkspaceRootAndConfig(t *testing.T) {
 }
 
 func TestInitializeToleratesMissingWorkspaceRoot(t *testing.T) {
-	dir := t.TempDir() // no .sigils.json anywhere above this
+	dir := t.TempDir() // no .sigils.yaml anywhere above this
 	s := newTestServer()
 	params := &protocol.InitializeParams{
 		WorkspaceFolders: []protocol.WorkspaceFolder{{URI: "file://" + dir}},
