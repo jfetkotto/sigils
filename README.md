@@ -77,4 +77,14 @@ git tag -a v0.2.0 -m "v0.2.0"
 git push origin v0.2.0
 ```
 
-Pushing a `v*` tag runs the release workflow, which tests, builds the linux/darwin binaries with goreleaser, stamps them with the tag, and publishes a GitHub release. `go install github.com/jfetkotto/sigils@v0.2.0` picks up the same version from the module.
+Pushing a `v*` tag runs the release workflow, which tests, builds the binaries below with goreleaser, stamps them with the tag, and publishes a GitHub release. `go install github.com/jfetkotto/sigils@v0.2.0` picks up the same version from the module.
+
+Each release ships these static binaries, one `.tar.gz` per platform (`sigils_<version>_<os>_<arch>.tar.gz`, containing `sigils`, `LICENSE` and `README.md`), plus a `checksums.txt` of SHA-256 sums:
+
+| OS | Arch | For |
+|----|------|-----|
+| linux | amd64 | x86-64 Linux |
+| linux | arm64 | ARM64 Linux |
+| darwin | arm64 | Apple Silicon Macs |
+
+There is no Intel Mac (darwin/amd64) build; use `go install` there. Windows is not built.
