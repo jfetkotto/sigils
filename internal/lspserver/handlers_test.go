@@ -14,6 +14,7 @@ import (
 
 	"github.com/jfetkotto/sigils/internal/document"
 	"github.com/jfetkotto/sigils/internal/sv"
+	"github.com/jfetkotto/sigils/internal/version"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -1605,8 +1606,8 @@ func TestInitializeReportsTheBuildVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	info := result.(protocol.InitializeResult).ServerInfo
-	if info == nil || info.Name != ServerName || info.Version == nil || *info.Version != serverVersion() || *info.Version == "" {
-		t.Fatalf("serverInfo = %+v, want name %q and version %q", info, ServerName, serverVersion())
+	if info == nil || info.Name != ServerName || info.Version == nil || *info.Version != version.String() || *info.Version == "" {
+		t.Fatalf("serverInfo = %+v, want name %q and version %q", info, ServerName, version.String())
 	}
 }
 

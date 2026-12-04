@@ -12,7 +12,7 @@ builds:
     flags:
       - -trimpath
     ldflags:
-      - -s -w
+      - -s -w -X github.com/jfetkotto/sigils/internal/version.version={{ .Tag }}
 
 archives:
   - formats: [tar.gz]
