@@ -2,10 +2,11 @@ package workspace
 
 import (
 	"errors"
-	"go.yaml.in/yaml/v3"
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // ConfigFileName is checked in at the workspace root and names the
