@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 
 	"github.com/tliron/commonlog"
@@ -11,11 +12,18 @@ import (
 
 	"github.com/jfetkotto/sigils/internal/initcmd"
 	"github.com/jfetkotto/sigils/internal/lspserver"
+	"github.com/jfetkotto/sigils/internal/version"
 )
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "init" {
-		os.Exit(initcmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "init":
+			os.Exit(initcmd.Run(os.Args[2:], os.Stdout, os.Stderr))
+		case "version":
+			fmt.Println(lspserver.ServerName, version.String())
+			os.Exit(0)
+		}
 	}
 	logFile := flag.String("log-file", "", "write logs to this file instead of stderr")
 	verbosity := flag.Int("verbosity", 1, "commonlog verbosity: -4 (none) through 2 (debug)")

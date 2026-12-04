@@ -10,7 +10,7 @@ The name is a backronym (**S**till **I**ndexing, **G**ive **I**t **L**onger, **S
 go install github.com/jfetkotto/sigils@latest
 ```
 
-Produces a `sigils` binary that speaks LSP over stdio.
+Produces a `sigils` binary that speaks LSP over stdio. `sigils version` shows which release it is.
 
 ## Features
 
@@ -67,3 +67,14 @@ roots = [".sigils.yaml"]
 ```
 
 `roots = [".sigils.yaml"]` matters: without it, Helix's own root detection can lock onto the nearest `.git` (e.g. an IP block's own repo) instead of the outer workspace root. `sigils` re-derives its own root independently either way, but this controls what Helix itself treats as the project root for its own UI purposes.
+
+## Releasing
+
+The git tag is the version: nothing in the source needs bumping. `sigils version` prints it (as does the `serverInfo` sigils reports to the editor).
+
+```sh
+git tag -a v0.2.0 -m "v0.2.0"
+git push origin v0.2.0
+```
+
+Pushing a `v*` tag runs the release workflow, which tests, builds the linux/darwin binaries with goreleaser, stamps them with the tag, and publishes a GitHub release. `go install github.com/jfetkotto/sigils@v0.2.0` picks up the same version from the module.
