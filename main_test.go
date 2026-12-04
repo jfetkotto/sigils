@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"go.yaml.in/yaml/v3"
 	"io"
 	"os"
 	"os/exec"
@@ -14,6 +13,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"go.yaml.in/yaml/v3"
+
+	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // buildBinary compiles the sigils binary once per test run so the end-to-end
@@ -168,7 +171,7 @@ func TestEndToEndLifecycle(t *testing.T) {
 	bin := buildBinary(t)
 
 	workspaceRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.yaml"), []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workspaceRoot, workspace.ConfigFileName), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rootURI := "file://" + workspaceRoot
@@ -501,7 +504,7 @@ func TestEndToEndFilelistWorkspaceWithInclude(t *testing.T) {
 	bin := buildBinary(t)
 
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, ".sigils.yaml"), []byte("filelists: [top.f]\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte("filelists: [top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(root, "common"), 0o755); err != nil {
@@ -644,7 +647,7 @@ func TestEndToEndDiagnostics(t *testing.T) {
 	bin := buildBinary(t)
 
 	workspaceRoot := t.TempDir()
-	if err := os.WriteFile(filepath.Join(workspaceRoot, ".sigils.yaml"), []byte("{}"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workspaceRoot, workspace.ConfigFileName), []byte("{}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	rootURI := "file://" + workspaceRoot
@@ -800,7 +803,7 @@ func TestInitSubcommandWritesAConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sigils init: %v\n%s", err, out)
 	}
-	data, err := os.ReadFile(filepath.Join(dir, ".sigils.yaml"))
+	data, err := os.ReadFile(filepath.Join(dir, workspace.ConfigFileName))
 	if err != nil {
 		t.Fatal(err)
 	}
