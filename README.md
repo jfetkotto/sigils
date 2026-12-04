@@ -25,7 +25,7 @@ install -m 755 sigils ~/.local/bin/
 
 To check the download, compare it against `checksums.txt` from the same release: `sha256sum -c --ignore-missing checksums.txt` on Linux, `shasum -a 256 -c --ignore-missing checksums.txt` on macOS.
 
-There is no prebuilt binary for Intel Macs or Windows; build from source instead.
+There is no prebuilt binary for Intel Macs; build from source there. Windows is not supported (see [Limitations](#limitations)): sigils only handles POSIX paths.
 
 ### From source
 
