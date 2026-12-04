@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"runtime/debug"
 	"strings"
 
 	"github.com/tliron/glsp"
@@ -12,21 +11,12 @@ import (
 
 	"github.com/jfetkotto/sigils/internal/document"
 	"github.com/jfetkotto/sigils/internal/sv"
+	"github.com/jfetkotto/sigils/internal/version"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // ServerName is the name sigils reports to the client and logs under.
 const ServerName = "sigils"
-
-// serverVersion is the module version this binary was built from, as the
-// Go toolchain recorded it: the release tag for "go install ...@vX.Y.Z",
-// "(devel)" for a build from a local checkout.
-func serverVersion() string {
-	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
-		return info.Main.Version
-	}
-	return "(devel)"
-}
 
 // Initialize finds the workspace root and its configuration, starts
 // indexing and file watching in the background, and reports the server's
@@ -93,7 +83,7 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 
 	openClose := true
 	change := protocol.TextDocumentSyncKindFull
-	version := serverVersion()
+	serverVersion := version.String()
 
 	var tokenProvider any
 	if cfg.SemanticTokensEnabled() {
@@ -126,7 +116,7 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 		},
 		ServerInfo: &protocol.InitializeResultServerInfo{
 			Name:    ServerName,
-			Version: &version,
+			Version: &serverVersion,
 		},
 	}, nil
 }
