@@ -1,5 +1,5 @@
 // Package workspace finds a sigils workspace and the source files in it:
-// FindRoot locates the root by its .sigils.yaml, LoadConfig reads that
+// FindRoot locates the root by its sigils.yaml, LoadConfig reads that
 // file, and a Discoverer expands its filelists into the set of files to
 // index.
 package workspace
@@ -15,7 +15,7 @@ import (
 var ErrRootNotFound = errors.New("workspace: no " + ConfigFileName + " found")
 
 // FindRoot locates the workspace root by walking upward from start looking
-// for ConfigFileName (.sigils.yaml), the way git walks up looking for .git
+// for ConfigFileName (sigils.yaml), the way git walks up looking for .git
 // -- ConfigFileName's mere presence marks the root, the same file whose
 // contents LoadConfig later reads, so there's no separate marker file to
 // keep in sync with it.

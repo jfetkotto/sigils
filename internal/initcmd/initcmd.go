@@ -1,4 +1,4 @@
-// Package initcmd implements "sigils init": it writes a .sigils.yaml for a
+// Package initcmd implements "sigils init": it writes a sigils.yaml for a
 // workspace with a placeholder for the filelist (or the filelists named on the
 // command line), so the file is a starting point to edit rather than something
 // to write from the docs.
@@ -19,7 +19,7 @@ import (
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
-// file is the layout of the generated .sigils.yaml: every field
+// file is the layout of the generated sigils.yaml: every field
 // workspace.Config reads.
 type file struct {
 	Filelists []string `yaml:"filelists"`

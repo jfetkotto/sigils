@@ -26,7 +26,7 @@ type SourceFile struct {
 // that recursively references other filelists. Implementations must be
 // symlink-aware. FilelistDiscoverer is the real implementation;
 // StaticDiscoverer is a stub (no filesystem walking) used when a workspace
-// has no .sigils.yaml filelist configuration.
+// has no sigils.yaml filelist configuration.
 type Discoverer interface {
 	Roots(ctx context.Context) ([]Root, error)
 	Files(ctx context.Context, root Root) ([]SourceFile, error)
