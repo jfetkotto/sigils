@@ -9,6 +9,10 @@ builds:
       - CGO_ENABLED=0
     goos: [linux, darwin]
     goarch: [amd64, arm64]
+    # Intel Macs are out of support; Apple Silicon uses darwin_arm64.
+    ignore:
+      - goos: darwin
+        goarch: amd64
     flags:
       - -trimpath
     ldflags:

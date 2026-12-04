@@ -6,11 +6,46 @@ The name is a backronym (**S**till **I**ndexing, **G**ive **I**t **L**onger, **S
 
 ## Install
 
+### Prebuilt binary
+
+Download the archive for your platform from the [latest release](https://github.com/jfetkotto/sigils/releases/latest):
+
+| Platform | Archive |
+|----------|---------|
+| Linux, x86-64 | `sigils_<version>_linux_amd64.tar.gz` |
+| Linux, ARM64 | `sigils_<version>_linux_arm64.tar.gz` |
+| macOS, Apple Silicon | `sigils_<version>_darwin_arm64.tar.gz` |
+
+Each archive holds the `sigils` binary (static, no dependencies), `LICENSE` and `README.md`. Unpack it and put `sigils` somewhere on your `PATH`:
+
+```sh
+tar xzf sigils_<version>_linux_amd64.tar.gz
+install -m 755 sigils ~/.local/bin/
+```
+
+To check the download, compare it against `checksums.txt` from the same release: `sha256sum -c --ignore-missing checksums.txt` on Linux, `shasum -a 256 -c --ignore-missing checksums.txt` on macOS.
+
+There is no prebuilt binary for Intel Macs; build from source there. Windows is not supported (see [Limitations](#limitations)): sigils only handles POSIX paths.
+
+### From source
+
+With Go installed:
+
 ```sh
 go install github.com/jfetkotto/sigils@latest
 ```
 
-Produces a `sigils` binary that speaks LSP over stdio. Flags: `-log-file <path>` (log there instead of stderr) and `-verbosity <n>` (-4 none to 2 debug). `sigils init` writes a config file (see below), and `sigils version` shows which release it is.
+or `@v0.1.0` etc. for a specific release.
+
+### Check it
+
+`sigils` speaks LSP over stdio, so your editor starts it; you don't run it yourself. To see which release you have:
+
+```sh
+sigils version
+```
+
+Flags, for your editor's server command: `-log-file <path>` (log there instead of stderr) and `-verbosity <n>` (-4 none to 2 debug). `sigils init` writes a config file (see [Configuration](#configuration)).
 
 ## Features
 
@@ -87,13 +122,3 @@ roots = [".sigils.yaml"]
 
 `roots = [".sigils.yaml"]` matters: without it, Helix's own root detection can lock onto the nearest `.git` (e.g. an IP block's own repo) instead of the outer workspace root. `sigils` re-derives its own root independently either way, but this controls what Helix itself treats as the project root for its own UI purposes.
 
-## Releasing
-
-The git tag is the version: nothing in the source needs bumping. `sigils version` prints it (as does the `serverInfo` sigils reports to the editor).
-
-```sh
-git tag -a v0.2.0 -m "v0.2.0"
-git push origin v0.2.0
-```
-
-Pushing a `v*` tag runs the release workflow, which tests, builds the linux/darwin binaries with goreleaser, stamps them with the tag, and publishes a GitHub release. `go install github.com/jfetkotto/sigils@v0.2.0` picks up the same version from the module.
