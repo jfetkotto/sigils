@@ -302,6 +302,10 @@ func (w *navWalker) typeName(t *ast.Type) {
 	if t.Name == "" || t.Inline != nil || t.TypeRef != nil {
 		return
 	}
+	if t.InterfacePort != "" {
+		w.interfacePortType(t)
+		return
+	}
 	if t.PackageQualifier == "" {
 		w.use(t.Pos(), t.Name, w.resolve(t.Name))
 		return
@@ -318,6 +322,34 @@ func (w *navWalker) typeName(t *ast.Type) {
 		at := p
 		at.Character += utf16Len(path[0]) + 2
 		w.use(at, t.Name, sym)
+	}
+}
+
+// interfacePortType records the port and the type of "typedef port.type_t
+// name;", the type being the one the port's interface declares (LRM 25.10).
+// Like "pkg::name_t", it is taken to be written without spaces.
+func (w *navWalker) interfacePortType(t *ast.Type) {
+	at := t.Pos()
+	at.Character -= utf16Len(t.InterfacePort) + 1
+	port := w.scope.Lookup(t.InterfacePort).Symbol
+	if port == nil {
+		return
+	}
+	w.use(at, t.InterfacePort, port)
+	decl, ok := port.Decl.(*ast.Port)
+	if !ok || port.Kind != sema.SymPort {
+		return
+	}
+	def, ok := w.b.s.comp.Lookup(decl.Type.Name)
+	if !ok {
+		return
+	}
+	ds, ok := w.b.s.model.DefinitionScope(def)
+	if !ok {
+		return
+	}
+	if sym, ok := ds.Own(t.Name); ok && sym.Kind == sema.SymTypedef {
+		w.use(t.Pos(), t.Name, sym)
 	}
 }
 

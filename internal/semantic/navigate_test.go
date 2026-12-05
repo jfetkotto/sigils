@@ -162,3 +162,22 @@ func TestNavigationOffNames(t *testing.T) {
 		}
 	}
 }
+
+// TestInterfacePortTypedef resolves the port and the type of "typedef
+// port.type_t name;" to the port and the typedef in the port's interface
+// (LRM 25.10), not to the typedef being declared.
+func TestInterfacePortTypedef(t *testing.T) {
+	text := "interface types_if;\n  typedef logic [3:0] id_t;\nendinterface\n" +
+		"interface dec_if (types_if types);\n  typedef types.id_t id_t;\nendinterface\n"
+	s := serviceForFiles(t, map[string]string{"u": text})
+	l, c := posAt(t, text, "types.id_t", len("types."))
+	def, ok := s.Definition("u", l, c)
+	if !ok || len(def) != 1 || def[0].Line != 1 || def[0].Character != 22 {
+		t.Fatalf("type definition: %+v", def)
+	}
+	l, c = posAt(t, text, "types.id_t", 1)
+	def, ok = s.Definition("u", l, c)
+	if !ok || len(def) != 1 || def[0].Line != 3 || def[0].Character != 27 {
+		t.Fatalf("port definition: %+v", def)
+	}
+}

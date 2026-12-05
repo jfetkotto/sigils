@@ -1361,3 +1361,13 @@ func TestScanStructureSkipsIncludedContent(t *testing.T) {
 		t.Fatalf("got %+v", res.Structure)
 	}
 }
+
+// TestScanDeclarationsTypedefFromInterfacePort renders "typedef port.type_t
+// name;" with its port (LRM 25.10).
+func TestScanDeclarationsTypedefFromInterfacePort(t *testing.T) {
+	src := "interface dec_if (types_if types);\n  typedef types.id_t id_t;\nendinterface\n"
+	idT := findDecl(t, ScanDeclarations("test.sv", src), "id_t")
+	if idT.TypedefKind() != "alias" || idT.AliasType() != "types.id_t" {
+		t.Fatalf("id_t: kind %q, alias %q, want alias types.id_t", idT.TypedefKind(), idT.AliasType())
+	}
+}
