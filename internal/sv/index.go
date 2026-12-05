@@ -2100,7 +2100,7 @@ func (ix *Index) CompleteSymbols(prefix string, limit int) (syms []Symbol, trunc
 // of uri: it leaves out a name whose every declaration is a class member the
 // cursor cannot reach (LRM 8.18). A local member is reached only inside its
 // own class, nested classes and out-of-block methods included; a protected
-// one inside any class, as the index does not follow "extends".
+// one also inside a class derived from it.
 func (ix *Index) CompleteSymbolsAt(uri string, line, character int, prefix string, limit int) (syms []Symbol, truncated bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -2108,14 +2108,58 @@ func (ix *Index) CompleteSymbolsAt(uri string, line, character int, prefix strin
 	return ix.completeLocked(prefix, limit, func(r declRef) bool {
 		fd := ix.fileLocked(r.uri)
 		d := &fd.decls[r.idx]
+		owner := ""
+		if d.Parent >= 0 && fd.decls[d.Parent].Kind == KindClass {
+			owner = fd.decls[d.Parent].Name
+		}
 		switch d.Access {
 		case "local":
-			return d.Parent >= 0 && fd.decls[d.Parent].Kind == KindClass && classes[fd.decls[d.Parent].Name]
+			return owner != "" && classes[owner]
 		case "protected":
-			return len(classes) > 0
+			for c := range classes {
+				if owner == "" || ix.derivesLocked(c, owner) {
+					return true
+				}
+			}
+			return false
 		}
 		return true
 	})
+}
+
+// derivesLocked reports whether class name is base or derives from it
+// through "extends". A chain that reaches a class the index does not hold (a
+// type parameter, or a library outside the workspace) may lead anywhere, so
+// it counts as deriving.
+func (ix *Index) derivesLocked(name, base string) bool {
+	seen := map[string]bool{}
+	next := []string{name}
+	for len(next) > 0 {
+		n := next[0]
+		next = next[1:]
+		if n == base {
+			return true
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		found := false
+		for _, r := range ix.byName[n] {
+			d := &ix.fileLocked(r.uri).decls[r.idx]
+			if d.Kind != KindClass {
+				continue
+			}
+			found = true
+			if d.Extends != "" {
+				next = append(next, d.Extends)
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	return false
 }
 
 // completeLocked lists the names starting with prefix, with the declarations

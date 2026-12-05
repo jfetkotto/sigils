@@ -1793,7 +1793,9 @@ func TestTextDocumentDefinitionOnModportOfInterfaceInstance(t *testing.T) {
 
 // TestTextDocumentCompletionClassMemberAccess leaves out class members the
 // cursor cannot reach (LRM 8.18): a local one outside its class and its
-// out-of-block methods, and a protected one outside every class.
+// out-of-block methods, and a protected one outside its class and the
+// classes derived from it. A class whose base is not in the index may derive
+// from anything, so it sees protected members.
 func TestTextDocumentCompletionClassMemberAccess(t *testing.T) {
 	s := newTestServer()
 	uri := "file:///a.sv"
@@ -1808,6 +1810,19 @@ endclass
 function void base::outside(); acc_v = 1; endfunction
 class other;
   function void g(); acc_v = 2; endfunction
+endclass
+class mid extends base;
+endclass
+class leaf extends mid;
+  function void g(); acc_v = 4; endfunction
+endclass
+class open_base extends not_indexed;
+  function void g(); acc_v = 5; endfunction
+endclass
+class cyc_a extends cyc_b;
+  function void g(); acc_v = 6; endfunction
+endclass
+class cyc_b extends cyc_a;
 endclass
 module top;
   initial acc_v = 3;
@@ -1846,8 +1861,11 @@ endmodule
 	}{
 		{"acc_v = 0;", all},
 		{"acc_v = 1;", all},
-		{"acc_v = 2;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 2;", []string{"acc_v"}},
 		{"acc_v = 3;", []string{"acc_v"}},
+		{"acc_v = 4;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 5;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 6;", []string{"acc_v"}},
 	} {
 		if got := labels(tc.marker); !slices.Equal(got, tc.want) {
 			t.Errorf("at %q: completions %q, want %q", tc.marker, got, tc.want)

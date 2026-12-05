@@ -192,6 +192,11 @@ type Declaration struct {
 	// local members.
 	ClassScope string
 
+	// Extends is a class's base class, by its bare name, "" for none. It is
+	// what completion follows to tell a derived class, which sees the base's
+	// protected members, from any other (LRM 8.18).
+	Extends string
+
 	// ext is one of *containerExt, *subprogramExt, *typedefExt,
 	// *enumMemberExt or *parameterExt, or nil when the declaration has no
 	// kind-specific data. See declaration.go.
@@ -514,7 +519,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Kind: KindClass, Name: n.Name,
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
-			Parent: parent,
+			Parent: parent, Extends: n.Extends,
 		})
 		walkDecls(n.Body, uri, idx, buckets, impBuckets, connBuckets, links)
 
