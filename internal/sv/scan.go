@@ -182,6 +182,16 @@ type Declaration struct {
 	// has something to show.
 	Detail string
 
+	// Access is "local" or "protected" for a class member declared so, ""
+	// otherwise (LRM 8.18). Completion leaves out a member the cursor
+	// cannot reach.
+	Access string
+
+	// ClassScope is the class of an out-of-block method definition, "C" in
+	// "function C::m", "" otherwise (LRM 8.24). Its body sees the class's
+	// local members.
+	ClassScope string
+
 	// ext is one of *containerExt, *subprogramExt, *typedefExt,
 	// *enumMemberExt or *parameterExt, or nil when the declaration has no
 	// kind-specific data. See declaration.go.
@@ -523,6 +533,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
 			Parent: parent, Prototype: n.Prototype,
+			Access: n.Access, ClassScope: n.Scope,
 			ext: newSubprogramExt(formatType(n.ReturnType), convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
@@ -533,6 +544,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
 			Parent: parent, Prototype: n.Prototype,
+			Access: n.Access, ClassScope: n.Scope,
 			ext: newSubprogramExt("", convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
@@ -589,6 +601,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Parent:   parent,
 			Detail:   formatType(n.Type),
 			TypeName: n.Type.Name,
+			Access:   n.Access,
 		})
 
 	case *ast.Parameter:

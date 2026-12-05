@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1786,6 +1787,70 @@ func TestTextDocumentDefinitionOnModportOfInterfaceInstance(t *testing.T) {
 		locs := definitionAt(t, s, "file:///top.sv", line, char)
 		if len(locs) != 1 || locs[0].URI != "file:///bus_if.sv" || locs[0].Range.Start.Line != 2 {
 			t.Errorf("line %d (%q): got %+v, want bus_if's modport mi", line, lines[line], locs)
+		}
+	}
+}
+
+// TestTextDocumentCompletionClassMemberAccess leaves out class members the
+// cursor cannot reach (LRM 8.18): a local one outside its class and its
+// out-of-block methods, and a protected one outside every class.
+func TestTextDocumentCompletionClassMemberAccess(t *testing.T) {
+	s := newTestServer()
+	uri := "file:///a.sv"
+	src := `class base;
+  local int acc_lv;
+  protected int acc_pv;
+  int acc_v;
+  local function int acc_lf(); return 0; endfunction
+  extern function void outside();
+  function void inside(); acc_v = 0; endfunction
+endclass
+function void base::outside(); acc_v = 1; endfunction
+class other;
+  function void g(); acc_v = 2; endfunction
+endclass
+module top;
+  initial acc_v = 3;
+endmodule
+`
+	if err := s.TextDocumentDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uri, LanguageID: "systemverilog", Version: 1, Text: src},
+	}); err != nil {
+		t.Fatalf("DidOpen: %v", err)
+	}
+	labels := func(marker string) []string {
+		t.Helper()
+		idx := strings.Index(src, marker) + len(marker) - len("_v = 0;") + 1
+		line := strings.Count(src[:idx], "\n")
+		character := idx - strings.LastIndex(src[:idx], "\n") - 1
+		result, err := s.TextDocumentCompletion(nil, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				Position:     protocol.Position{Line: uint32(line), Character: uint32(character)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("TextDocumentCompletion: %v", err)
+		}
+		items, _ := result.([]protocol.CompletionItem)
+		var out []string
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+	all := []string{"acc_lf", "acc_lv", "acc_pv", "acc_v"}
+	for _, tc := range []struct {
+		marker string
+		want   []string
+	}{
+		{"acc_v = 0;", all},
+		{"acc_v = 1;", all},
+		{"acc_v = 2;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 3;", []string{"acc_v"}},
+	} {
+		if got := labels(tc.marker); !slices.Equal(got, tc.want) {
+			t.Errorf("at %q: completions %q, want %q", tc.marker, got, tc.want)
 		}
 	}
 }
