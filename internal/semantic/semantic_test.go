@@ -210,3 +210,39 @@ endmodule
 		t.Fatalf("got %+v", byFile)
 	}
 }
+
+// Interface ports that are arrays of interfaces, connected to a whole array,
+// a slice, and passed down a level, with their elements used inside, are
+// clean.
+func TestDiagnosticsOfInterfaceArrayPortsAreEmpty(t *testing.T) {
+	src := `interface bus_if;
+  logic v;
+  modport mi (input v);
+endinterface
+module leaf (bus_if.mi b);
+endmodule
+module many (bus_if.mi b [3:0]);
+  leaf l2 (.b(b[2]));
+  for (genvar i = 0; i < 4; i++) begin : g
+    leaf u (.b(b[i]));
+  end
+endmodule
+module pair (bus_if.mi p [1:0]);
+  leaf l (.b(p[0]));
+endmodule
+module relay (bus_if.mi r [3:0]);
+  many m (.b(r));
+endmodule
+module top;
+  bus_if bus [3:0] ();
+  bus_if grid [1:0][1:0] ();
+  many  u_whole (.b(bus));
+  pair  u_slice (.p(grid[1]));
+  relay u_relay (.r(bus));
+endmodule
+`
+	s := serviceFor(t, "file:///ap.sv", src)
+	if byFile, _ := s.Diagnostics(); len(byFile) != 0 {
+		t.Fatalf("got %+v", byFile)
+	}
+}

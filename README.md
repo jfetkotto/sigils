@@ -95,7 +95,7 @@ Each filelist entry may itself point at other filelists (nested, resolved recurs
 
 ## Limitations
 
-- svparse v2 is pre-release; its known limits apply: one `` `default_nettype`` per design, `defparam` paths with indices, type parameters are not substituted in types, and arrays of interfaces are not resolved
+- svparse v2 is pre-release; its known limits apply: one `` `default_nettype`` per design, `defparam` paths with indices, type parameters are not substituted in types, and an interface array connected to an instance array (`m u [3:0] (.b(bus))`) is not split across its copies
 - Class, constraint, covergroup, assertion and clocking-block bodies are parsed but not yet looked into by the undeclared-name check
 - Rename is lexical, not semantic, even with `semanticNavigation: true`
 - Diagnostics are push-only (no LSP 3.17 pull)
