@@ -246,3 +246,28 @@ endmodule
 		t.Fatalf("got %+v", byFile)
 	}
 }
+
+// An interface array connected to an instance array, one element to each
+// instance, is clean.
+func TestDiagnosticsOfInterfaceArraysAcrossInstanceArraysAreEmpty(t *testing.T) {
+	src := `interface bus_if;
+  logic v;
+  modport mi (input v);
+endinterface
+module leaf (bus_if.mi b);
+endmodule
+module pair (bus_if.mi p [1:0]);
+endmodule
+module top;
+  bus_if bus [3:0] ();
+  bus_if grid [1:0][1:0] ();
+  leaf u [3:0] (.b(bus));
+  leaf s [1:0] (.b(grid[1]));
+  pair w [1:0] (.p(grid));
+endmodule
+`
+	s := serviceFor(t, "file:///ia2.sv", src)
+	if byFile, _ := s.Diagnostics(); len(byFile) != 0 {
+		t.Fatalf("got %+v", byFile)
+	}
+}
