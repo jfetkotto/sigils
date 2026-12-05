@@ -1768,3 +1768,24 @@ endmodule
 		t.Fatalf("expected nil inside a declaration header, got %+v", got)
 	}
 }
+
+// A modport written after an interface instance in a port connection, plain
+// or on an element of an interface array, resolves to the modport declared
+// in the instance's interface.
+func TestTextDocumentDefinitionOnModportOfInterfaceInstance(t *testing.T) {
+	s := newTestServer()
+	openDoc(t, s, "file:///bus_if.sv", "interface bus_if;\n  logic v;\n  modport mi (input v);\nendinterface\n")
+	openDoc(t, s, "file:///other_if.sv", "interface other_if;\n  logic w;\n  modport mi (input w);\nendinterface\n")
+	openDoc(t, s, "file:///leaf.sv", "module leaf (bus_if.mi b);\nendmodule\n")
+	src := "module top;\n  bus_if single ();\n  bus_if bus [3:0] ();\n  bus_if grid [1:0][1:0] ();\n  leaf u0 (.b(single.mi));\n  leaf u1 (.b(bus[2].mi));\n  leaf u2 (.b(grid[1][0].mi));\nendmodule\n"
+	openDoc(t, s, "file:///top.sv", src)
+
+	lines := strings.Split(src, "\n")
+	for _, line := range []int{4, 5, 6} {
+		char := strings.LastIndex(lines[line], "mi")
+		locs := definitionAt(t, s, "file:///top.sv", line, char)
+		if len(locs) != 1 || locs[0].URI != "file:///bus_if.sv" || locs[0].Range.Start.Line != 2 {
+			t.Errorf("line %d (%q): got %+v, want bus_if's modport mi", line, lines[line], locs)
+		}
+	}
+}

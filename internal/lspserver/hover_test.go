@@ -1086,3 +1086,22 @@ func TestHoverOnLiteralShowsOnlySemanticMeaning(t *testing.T) {
 		t.Fatalf("got %q", value)
 	}
 }
+
+// Hover on a modport written after an element of an interface array shows
+// the modport, as it does after a plain instance.
+func TestHoverOnModportOfInterfaceArrayElement(t *testing.T) {
+	s := newTestServer()
+	src := "interface bus_if;\n  logic v;\n  modport mi (input v);\nendinterface\n" +
+		"module leaf (bus_if.mi b);\nendmodule\n" +
+		"module top;\n  bus_if bus [3:0] ();\n  leaf u1 (.b(bus[2].mi));\nendmodule\n"
+	openDoc(t, s, "file:///top.sv", src)
+	line := "  leaf u1 (.b(bus[2].mi));"
+	h := hoverAt(t, s, "file:///top.sv", 8, strings.LastIndex(line, "mi"))
+	if h == nil {
+		t.Fatal("no hover")
+	}
+	content, ok := h.Contents.(protocol.MarkupContent)
+	if !ok || content.Value != "```systemverilog\nmodport mi (input v)\n```" {
+		t.Fatalf("hover = %+v", h.Contents)
+	}
+}
