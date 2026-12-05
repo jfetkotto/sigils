@@ -1803,7 +1803,7 @@ func TestTextDocumentCompletionClassMemberAccess(t *testing.T) {
   int acc_v;
   local function int acc_lf(); return 0; endfunction
   extern function void outside();
-  function void inside(); acc_v = 0; endfunction
+  function void own_use(); acc_v = 0; endfunction
 endclass
 function void base::outside(); acc_v = 1; endfunction
 class other;
