@@ -1384,3 +1384,38 @@ func TestScanDeclarationsPortAndArgumentQualifiers(t *testing.T) {
 		}
 	}
 }
+
+// TestScanDeclarationsInheritedPortDetail gives an ANSI port written with no
+// direction, kind or type those of the port before it (LRM 23.2.2.3), in
+// both its declaration and its module's port list. A non-ANSI header is left
+// alone.
+func TestScanDeclarationsInheritedPortDetail(t *testing.T) {
+	src := "module leaf(input logic [3:0] a, b, output var c, d, input bus_t e, f);\nendmodule\n" +
+		"module old(x, y);\n  input x;\n  output y;\nendmodule\n"
+	decls := ScanDeclarations("test.sv", src)
+	want := map[string]string{
+		"a": "input logic [3:0]", "b": "input logic [3:0]",
+		"c": "output var", "d": "output var",
+		"e": "input bus_t", "f": "input bus_t",
+	}
+	for name, w := range want {
+		if got := findDecl(t, decls, name).Detail; got != w {
+			t.Errorf("%s detail = %q, want %q", name, got, w)
+		}
+	}
+	if f := findDecl(t, decls, "f"); f.TypeName != "bus_t" {
+		t.Errorf("f.TypeName = %q, want bus_t", f.TypeName)
+	}
+	leaf := findDecl(t, decls, "leaf")
+	for _, p := range leaf.Ports() {
+		if p.Detail != want[p.Name] {
+			t.Errorf("leaf port %s detail = %q, want %q", p.Name, p.Detail, want[p.Name])
+		}
+	}
+	old := findDecl(t, decls, "old")
+	for _, p := range old.Ports() {
+		if p.Name == "y" && strings.HasPrefix(p.Detail, "input") {
+			t.Errorf("non-ANSI y inherited %q", p.Detail)
+		}
+	}
+}
