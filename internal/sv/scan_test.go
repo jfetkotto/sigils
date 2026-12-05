@@ -1371,3 +1371,16 @@ func TestScanDeclarationsTypedefFromInterfacePort(t *testing.T) {
 		t.Fatalf("id_t: kind %q, alias %q, want alias types.id_t", idT.TypedefKind(), idT.AliasType())
 	}
 }
+
+// TestScanDeclarationsPortAndArgumentQualifiers keeps "var" on a variable
+// port (LRM 23.2.2.3) and "const" on a "const ref" argument (LRM 13.5.2).
+func TestScanDeclarationsPortAndArgumentQualifiers(t *testing.T) {
+	src := "module leaf(output var q);\n" +
+		"  function automatic int f(const ref int a[], ref int b);\n    return 0;\n  endfunction\nendmodule\n"
+	decls := ScanDeclarations("test.sv", src)
+	for name, want := range map[string]string{"q": "output var", "a": "const ref int", "b": "ref int"} {
+		if got := findDecl(t, decls, name).Detail; got != want {
+			t.Errorf("%s detail = %q, want %q", name, got, want)
+		}
+	}
+}

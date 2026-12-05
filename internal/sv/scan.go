@@ -465,7 +465,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 				Line: port.Line, Character: port.Character,
 				EndLine: port.Line, EndCharacter: port.Character + UTF16Len(port.Name),
 				Parent:   idx,
-				Detail:   portDetail(port.Direction, port.Type),
+				Detail:   portDetail(port.Direction, port.Type, false, port.Var),
 				TypeName: port.Type.Name,
 			})
 		}
@@ -672,7 +672,7 @@ func convertPorts(ports []ast.Port) []Port {
 	}
 	out := make([]Port, len(ports))
 	for i, p := range ports {
-		out[i] = Port{Name: p.Name, Detail: portDetail(p.Direction, p.Type)}
+		out[i] = Port{Name: p.Name, Detail: portDetail(p.Direction, p.Type, false, p.Var)}
 	}
 	return out
 }
@@ -695,7 +695,7 @@ func appendArgDecls(buckets map[string][]Declaration, uri string, idx int, proto
 			Line: a.Line, Character: a.Character,
 			EndLine: a.Line, EndCharacter: a.Character + UTF16Len(a.Name),
 			Parent:   idx,
-			Detail:   portDetail(a.Direction, a.Type),
+			Detail:   portDetail(a.Direction, a.Type, a.Const, false),
 			TypeName: a.Type.Name,
 		})
 	}
@@ -707,7 +707,7 @@ func convertArgs(args []ast.Arg) []Port {
 	}
 	out := make([]Port, len(args))
 	for i, a := range args {
-		out[i] = Port{Name: a.Name, Detail: portDetail(a.Direction, a.Type)}
+		out[i] = Port{Name: a.Name, Detail: portDetail(a.Direction, a.Type, a.Const, false)}
 	}
 	return out
 }
@@ -743,10 +743,19 @@ func paramDetail(t ast.Type, def ast.Expr) string {
 	return strings.Join(parts, " ")
 }
 
-func portDetail(dir ast.Direction, t ast.Type) string {
-	parts := make([]string, 0, 2)
+// portDetail renders a port's or argument's direction and type as written,
+// with "const" before a "const ref" argument (LRM 13.5.2) and "var" after
+// the direction of a variable port (LRM 23.2.2.3).
+func portDetail(dir ast.Direction, t ast.Type, isConst, isVar bool) string {
+	parts := make([]string, 0, 4)
+	if isConst {
+		parts = append(parts, "const")
+	}
 	if dir != ast.DirUnspecified {
 		parts = append(parts, string(dir))
+	}
+	if isVar {
+		parts = append(parts, "var")
 	}
 	if typeText := formatType(t); typeText != "" {
 		parts = append(parts, typeText)
