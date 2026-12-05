@@ -177,3 +177,36 @@ func TestLintHonoursSuppressionComments(t *testing.T) {
 		t.Fatal("the suppression comment was ignored")
 	}
 }
+
+// Elements of interface arrays connected to interface ports, directly, with
+// a modport, by a constant or a genvar, and passed down a level, are clean.
+func TestDiagnosticsOfInterfaceArrayElementsAreEmpty(t *testing.T) {
+	src := `interface bus_if;
+  logic v;
+  modport mo (output v);
+  modport mi (input v);
+endinterface
+module leaf (bus_if.mi b);
+endmodule
+module mid (bus_if.mi b);
+  leaf l (.b(b));
+endmodule
+module top;
+  localparam int K = 1;
+  bus_if bus [3:0] ();
+  bus_if grid [1:0][1:0] ();
+  leaf u0 (.b(bus[0]));
+  leaf u1 (.b(bus[K]));
+  leaf u2 (.b(bus[2].mi));
+  leaf u3 (.b(grid[1][0]));
+  mid  u4 (.b(bus[3]));
+  for (genvar i = 0; i < 4; i++) begin : g
+    leaf u (.b(bus[i]));
+  end
+endmodule
+`
+	s := serviceFor(t, "file:///ia.sv", src)
+	if byFile, _ := s.Diagnostics(); len(byFile) != 0 {
+		t.Fatalf("got %+v", byFile)
+	}
+}

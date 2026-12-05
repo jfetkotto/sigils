@@ -102,6 +102,35 @@ func TestDotReceiverAtFindsReceiverBeforeDot(t *testing.T) {
 	}
 }
 
+func TestDotReceiverAtSkipsElementSelects(t *testing.T) {
+	cases := []struct {
+		line, word, receiver string
+		receiverStart        int
+	}{
+		{"  .b(bus[2].mi)", "mi", "bus", 5},
+		{"  .b(grid[1][0].mi)", "mi", "grid", 5},
+		{"x = bus[i].v;", "v", "bus", 4},
+		{"x = s[a[1]].f;", "f", "s", 4},
+	}
+	for _, c := range cases {
+		col := strings.LastIndex(c.line, c.word)
+		_, start, ok := WordAt(c.line, 0, col)
+		if !ok {
+			t.Fatalf("%q: WordAt setup failed", c.line)
+		}
+		receiver, receiverStart, ok := DotReceiverAt(c.line, 0, start)
+		if !ok || receiver != c.receiver || receiverStart != c.receiverStart {
+			t.Errorf("%q: DotReceiverAt = %q, %d, %v; want %q, %d, true", c.line, receiver, receiverStart, ok, c.receiver, c.receiverStart)
+		}
+	}
+	for _, line := range []string{"x = (a).b;", "x = a].b;", "x = [1].b;"} {
+		_, start, _ := WordAt(line, 0, strings.LastIndex(line, "b"))
+		if r, _, ok := DotReceiverAt(line, 0, start); ok {
+			t.Errorf("%q: unexpected receiver %q", line, r)
+		}
+	}
+}
+
 func TestDotReceiverAtNoneForPlainIdentifier(t *testing.T) {
 	_, start, _ := WordAt("foo bar;", 0, 1)
 	if _, _, ok := DotReceiverAt("foo bar;", 0, start); ok {
