@@ -517,7 +517,7 @@ func (s *Server) TextDocumentCompletion(_ *glsp.Context, params *protocol.Comple
 		return completionResult(items, false), nil
 	}
 
-	items, truncated := s.symbolCompletionItems(text, line, character)
+	items, truncated := s.symbolCompletionItems(text, params.TextDocument.URI, line, character)
 	return completionResult(items, truncated), nil
 }
 
@@ -638,7 +638,7 @@ func (s *Server) structMemberCompletionItems(text, uri string, line, character i
 // maxSymbolCompletions, so the caller can mark the response incomplete
 // (see completionResult) rather than let the client mistake a capped
 // result for the full symbol table.
-func (s *Server) symbolCompletionItems(text string, line, character int) ([]protocol.CompletionItem, bool) {
+func (s *Server) symbolCompletionItems(text, uri string, line, character int) ([]protocol.CompletionItem, bool) {
 	prefixStart, _ := sv.CompletionEditRange(text, line, character)
 	prefix := sv.LineSlice(text, line, prefixStart, character)
 	if prefix == "" {
@@ -648,7 +648,7 @@ func (s *Server) symbolCompletionItems(text string, line, character int) ([]prot
 		return nil, false
 	}
 
-	symbols, truncated := s.index.CompleteSymbols(prefix, maxSymbolCompletions)
+	symbols, truncated := s.index.CompleteSymbolsAt(uri, line, character, prefix, maxSymbolCompletions)
 	if len(symbols) == 0 {
 		return nil, false
 	}

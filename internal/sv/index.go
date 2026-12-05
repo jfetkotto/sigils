@@ -2093,18 +2093,89 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 func (ix *Index) CompleteSymbols(prefix string, limit int) (syms []Symbol, truncated bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
+	return ix.completeLocked(prefix, limit, nil)
+}
 
+// CompleteSymbolsAt is CompleteSymbols for a cursor at line and character
+// of uri: it leaves out a name whose every declaration is a class member the
+// cursor cannot reach (LRM 8.18). A local member is reached only inside its
+// own class, nested classes and out-of-block methods included; a protected
+// one inside any class, as the index does not follow "extends".
+func (ix *Index) CompleteSymbolsAt(uri string, line, character int, prefix string, limit int) (syms []Symbol, truncated bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	classes := ix.classesAtLocked(uri, line, character)
+	return ix.completeLocked(prefix, limit, func(r declRef) bool {
+		fd := ix.fileLocked(r.uri)
+		d := &fd.decls[r.idx]
+		switch d.Access {
+		case "local":
+			return d.Parent >= 0 && fd.decls[d.Parent].Kind == KindClass && classes[fd.decls[d.Parent].Name]
+		case "protected":
+			return len(classes) > 0
+		}
+		return true
+	})
+}
+
+// completeLocked lists the names starting with prefix, with the declarations
+// keep accepts (all of them for nil); a name with none is left out.
+func (ix *Index) completeLocked(prefix string, limit int, keep func(declRef) bool) (syms []Symbol, truncated bool) {
 	names := ix.sortedNamesLocked()
 	i, _ := slices.BinarySearch(names, prefix)
 	for ; i < len(names) && strings.HasPrefix(names[i], prefix); i++ {
+		refs := ix.byName[names[i]]
+		if keep != nil {
+			refs = slices.DeleteFunc(slices.Clone(refs), func(r declRef) bool { return !keep(r) })
+			if len(refs) == 0 {
+				continue
+			}
+		}
 		if limit > 0 && len(syms) == limit {
 			return syms, true
 		}
-		ref := ix.primaryRefLocked(ix.byName[names[i]])
+		ref := ix.primaryRefLocked(refs)
 		d := &ix.fileLocked(ref.uri).decls[ref.idx]
 		syms = append(syms, Symbol{Name: names[i], Kind: d.Kind, ReturnType: d.ReturnType(), Args: d.Args()})
 	}
 	return syms, false
+}
+
+// classesAtLocked names the classes whose members a cursor at line and
+// character of uri is inside: each class enclosing it, and the class of an
+// out-of-block method enclosing it.
+func (ix *Index) classesAtLocked(uri string, line, character int) map[string]bool {
+	fd := ix.fileLocked(uri)
+	var out map[string]bool
+	for i := range fd.decls {
+		d := &fd.decls[i]
+		name := ""
+		switch {
+		case d.Kind == KindClass:
+			name = d.Name
+		case d.ClassScope != "":
+			name = d.ClassScope
+		}
+		if name == "" || !declContains(d, line, character) {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[name] = true
+	}
+	return out
+}
+
+// declContains reports whether line and character fall within d's range.
+func declContains(d *Declaration, line, character int) bool {
+	if line < d.Line || line > d.EndLine {
+		return false
+	}
+	if line == d.Line && character < d.Character {
+		return false
+	}
+	return line != d.EndLine || character <= d.EndCharacter
 }
 
 // childRefsLocked returns every declRef that's a direct child of the
