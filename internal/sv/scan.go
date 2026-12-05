@@ -459,7 +459,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Parent: parent,
 			ext:    newContainerExt(convertPorts(n.Ports), convertParams(n.Params)),
 		})
-		for _, port := range n.Ports {
+		for _, port := range inheritedPorts(n.Ports) {
 			appendDecl(buckets, uri, Declaration{
 				Kind: KindPort, Name: port.Name,
 				Line: port.Line, Character: port.Character,
@@ -671,10 +671,34 @@ func convertPorts(ports []ast.Port) []Port {
 		return nil
 	}
 	out := make([]Port, len(ports))
-	for i, p := range ports {
+	for i, p := range inheritedPorts(ports) {
 		out[i] = Port{Name: p.Name, Detail: portDetail(p.Direction, p.Type, false, p.Var)}
 	}
 	return out
+}
+
+// inheritedPorts is ports as they apply: in an ANSI list, a port written with
+// no direction, port kind or data type takes all three from the port before
+// it, so "b" in "input logic [3:0] a, b" is "input logic [3:0]" (LRM
+// 23.2.2.3). A list with no direction or type at all is a non-ANSI header,
+// whose ports are left as they are.
+func inheritedPorts(ports []ast.Port) []ast.Port {
+	out := make([]ast.Port, len(ports))
+	for i, p := range ports {
+		if i > 0 && p.Direction == ast.DirUnspecified && !p.Var && bareType(p.Type) {
+			prev := out[i-1]
+			if prev.Direction != ast.DirUnspecified || prev.Var || !bareType(prev.Type) {
+				p.Direction, p.Var, p.Type = prev.Direction, prev.Var, prev.Type
+			}
+		}
+		out[i] = p
+	}
+	return out
+}
+
+// bareType reports whether nothing of t was written.
+func bareType(t ast.Type) bool {
+	return t.Name == "" && t.Inline == nil && len(t.PackedDims) == 0 && !t.Signed && !t.Unsigned && t.TypeRef == nil
 }
 
 // appendArgDecls records each of a function/task's arguments as its own
