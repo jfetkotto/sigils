@@ -786,6 +786,10 @@ func formatType(t ast.Type) string {
 		b.WriteString(t.PackageQualifier)
 		b.WriteString("::")
 	}
+	if t.InterfacePort != "" {
+		b.WriteString(t.InterfacePort)
+		b.WriteString(".")
+	}
 	b.WriteString(t.Name)
 	for _, d := range t.PackedDims {
 		b.WriteString(" [")
