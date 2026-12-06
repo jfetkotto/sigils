@@ -169,10 +169,13 @@ func TestIncludeCacheSkipsTheSearchAndTheRead(t *testing.T) {
 
 	for i := range 3 {
 		r := factory()
-		text, uri, err := r.Resolve("defs.svh", from)
-		if err != nil || text != "`define A 1\n" || uri != pathToURI(filepath.Join(inc, "defs.svh")) {
-			t.Fatalf("resolve %d: %q %q %v", i, text, uri, err)
+		for range 4 { // a header is resolved many times in one scan
+			text, uri, err := r.Resolve("defs.svh", from)
+			if err != nil || text != "`define A 1\n" || uri != pathToURI(filepath.Join(inc, "defs.svh")) {
+				t.Fatalf("resolve %d: %q %q %v", i, text, uri, err)
+			}
 		}
+		uri := pathToURI(filepath.Join(inc, "defs.svh"))
 		if got := r.Resolved(); len(got) != 1 || got[0] != uri {
 			t.Fatalf("resolve %d: resolved %v, want [%s]", i, got, uri)
 		}
@@ -180,8 +183,9 @@ func TestIncludeCacheSkipsTheSearchAndTheRead(t *testing.T) {
 	if *reads != 1 {
 		t.Errorf("read the header %d times, want 1", *reads)
 	}
-	// The first resolve stats the includer's directory (a miss) and then the
-	// header; each later one stats only the header.
+	// The first scan stats the includer's directory (a miss) and then the
+	// header; each later scan stats only the header, once however often it
+	// is included.
 	if *stats != 4 {
 		t.Errorf("made %d stats, want 4", *stats)
 	}

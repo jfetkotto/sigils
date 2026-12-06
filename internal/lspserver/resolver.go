@@ -130,8 +130,11 @@ type includeResolver struct {
 	incdirs  []string
 	resolved []string
 	seen     map[string]bool
-	cache    *includeCache // nil: no caching
+	cache    *includeCache              // nil: no caching
+	memo     map[includeKey]memoInclude // what this scan has already resolved
 }
+
+type memoInclude struct{ uri, text string }
 
 // newIncludeResolverFactory returns a sv.ResolverFactory that builds a
 // fresh includeResolver, configured with incdirs, on every call.
@@ -161,9 +164,16 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 	}
 
 	key := includeKey{includedPath, filepath.Dir(fromPath)}
+	if m, ok := r.memo[key]; ok {
+		// A header is included many times in one scan, by the files it
+		// includes in turn: it is looked for once, and read the same each time.
+		return m.text, m.uri, nil
+	}
 	if r.cache != nil {
 		if path, text, ok := r.cache.lookup(key); ok {
-			return text, r.note(path), nil
+			uri := r.note(path)
+			r.remember(key, uri, text)
+			return text, uri, nil
 		}
 	}
 
@@ -210,10 +220,22 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 		if r.cache != nil {
 			r.cache.remember(key, candidate)
 		}
-		return string(data), r.note(candidate), nil
+		uri := r.note(candidate)
+		r.remember(key, uri, string(data))
+		return string(data), uri, nil
 	}
 
 	return "", "", fmt.Errorf("could not find %q (tried: %v)", includedPath, tried)
+}
+
+func (r *includeResolver) remember(key includeKey, uri, text string) {
+	if r.cache == nil {
+		return
+	}
+	if r.memo == nil {
+		r.memo = make(map[includeKey]memoInclude)
+	}
+	r.memo[key] = memoInclude{uri, text}
 }
 
 // note records candidate as resolved by this instance, once, and returns its URI.
