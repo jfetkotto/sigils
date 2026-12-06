@@ -96,11 +96,13 @@ type Server struct {
 // is indexed until Initialize runs.
 func NewServer(log commonlog.Logger) *Server {
 	index := sv.NewIndex()
+	sem := semantic.New(func() semantic.Snapshot { snap := index.Snapshot(); return semantic.Snapshot(snap) })
+	sem.SetGeneration(index.ASTGeneration)
 	return &Server{
 		log:       log,
 		docs:      document.NewStore(),
 		index:     index,
-		sem:       semantic.New(func() semantic.Snapshot { snap := index.Snapshot(); return semantic.Snapshot(snap) }),
+		sem:       sem,
 		includes:  newIncludeCache(),
 		published: make(map[string][]shownDiagnostic),
 		semDiags:  make(map[string][]shownDiagnostic),

@@ -358,3 +358,24 @@ func TestIncludedInTwoContexts(t *testing.T) {
 		t.Fatalf("references of hv: %v %v", ok, locs)
 	}
 }
+
+// TestCurrentModelTakesNoSnapshot checks that a request which finds the model
+// current does not take a snapshot of the workspace to find out.
+func TestCurrentModelTakesNoSnapshot(t *testing.T) {
+	toks, _ := preprocessor.Preprocess("file:///t.sv", "module m;\n  logic a;\n  assign a = 1'b0;\nendmodule\n", nil)
+	f, _ := parser.Parse("file:///t.sv", toks)
+	gen, snaps := uint64(1), 0
+	s := New(func() Snapshot { snaps++; return Snapshot{Files: []*ast.File{f}, Generation: gen} })
+	s.SetGeneration(func() uint64 { return gen })
+	for range 5 {
+		s.Describe("file:///t.sv", 2, 9, "a")
+	}
+	if snaps != 1 {
+		t.Fatalf("took %d snapshots for 5 requests of one generation, want 1", snaps)
+	}
+	gen = 2
+	s.Describe("file:///t.sv", 2, 9, "a")
+	if snaps != 2 {
+		t.Fatalf("took %d snapshots after the workspace changed, want 2", snaps)
+	}
+}
