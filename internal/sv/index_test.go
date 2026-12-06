@@ -2640,3 +2640,75 @@ func TestSnapshotIncluded(t *testing.T) {
 		t.Fatalf("Included = %v, want %v", got, want)
 	}
 }
+
+// A local declared in a function or task body is visible only in that
+// subprogram (LRM 6.21, 13.3, 23.9), so its references are the uses inside it.
+func TestScopedOccurrencesSubprogramLocalRestrictedToSubprogram(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic tmp;\n  assign tmp = 1;\n"+
+		"  function int f();\n    int tmp;\n    tmp = 2;\n    return tmp;\n  endfunction\n"+
+		"  task t();\n    int tmp;\n    tmp = 3;\n  endtask\nendmodule\n")
+	ix.SetFile("file:///b.sv", "module n;\n  function int g();\n    int tmp;\n    return tmp;\n  endfunction\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 5, 5, "tmp", "", false))
+	if a := got["file:///a.sv"]; len(a) != 3 || a[0] != 4 || a[1] != 5 || a[2] != 6 {
+		t.Errorf("expected only f's local and its uses (lines 4 to 6), got %v", a)
+	}
+	if len(got["file:///b.sv"]) != 0 {
+		t.Errorf("another file's same-named local must be excluded, got %v", got["file:///b.sv"])
+	}
+	// The module's own tmp is unaffected: it has no use inside f or t.
+	mod := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 1, 8, "tmp", "", false))
+	for _, l := range mod["file:///a.sv"] {
+		if l >= 3 {
+			t.Errorf("module tmp must not include subprogram locals, got line %d", l)
+		}
+	}
+}
+
+// A local hides a wildcard-imported package name (LRM 26.3, 23.9), so its uses
+// are not references to the package member.
+func TestScopedOccurrencesPackageMemberDropsSubprogramLocalShadow(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///pkg.sv", "package pa;\n  localparam int X = 1;\nendpackage\n")
+	ix.SetFile("file:///m.sv", "module m;\n  import pa::*;\n  localparam int A = X;\n"+
+		"  function int f();\n    int X;\n    X = 2;\n    return X;\n  endfunction\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///pkg.sv", 1, 17, "X", "", false))
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 2 {
+		t.Errorf("only the use on line 2 reaches pa::X, got %v", m)
+	}
+}
+
+// A non-ANSI argument is declared in the subprogram's own scope (LRM 13.3).
+func TestNonANSIArgumentResolvesInsideBody(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic a;\n  function int g;\n    input int a;\n    return a;\n  endfunction\nendmodule\n")
+	locs, ok := ix.FindDefinition("file:///a.sv", 4, 11, "a", "", false)
+	if !ok || len(locs) != 1 || locs[0].Line != 3 {
+		t.Fatalf("expected the argument on line 3, got %+v (ok=%v)", locs, ok)
+	}
+}
+
+// A prototype has no body, so it declares no locals.
+func TestPrototypeHasNoLocals(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "class c;\n  extern function int f(int a);\nendclass\n")
+	for _, d := range ix.FileDeclarations("file:///a.sv") {
+		if d.Kind == KindVariable {
+			t.Errorf("unexpected local %+v", d)
+		}
+	}
+}
+
+// A use inside a subprogram before its local of the same name is declared is
+// not provably the local (LRM 23.9), so the module's references keep it.
+func TestScopedOccurrencesKeepsUseBeforeSubprogramLocal(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic v;\n  function int f();\n    v = 1;\n    int v;\n    return v;\n  endfunction\nendmodule\n")
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 1, 8, "v", "", false))
+	a := got["file:///a.sv"]
+	if len(a) != 2 || a[0] != 1 || a[1] != 3 {
+		t.Errorf("expected the declaration and the use before the local (lines 1, 3), got %v", a)
+	}
+}
