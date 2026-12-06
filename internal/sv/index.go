@@ -413,6 +413,45 @@ func (ix *Index) Diagnostics(uri string) []Diagnostic {
 	return slices.Clone(ix.errByURI[uri])
 }
 
+// NamedCallArgumentSites returns every "(.name(" or ", .name(" site that is not
+// a port or parameter connection: where a call may name a function or task
+// argument (LRM 13.5), which the semantic model does not record.
+func (ix *Index) NamedCallArgumentSites(name string) []Location {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.namedArgOccurrencesLocked("", &Declaration{}, name, "")
+}
+
+// HasWithClauseUse reports whether name is written inside a "with" clause
+// anywhere in the workspace, where it is looked up in the object's class
+// before the enclosing scope (LRM 18.7).
+func (ix *Index) HasWithClauseUse(name string) bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for _, occs := range ix.occByName[name] {
+		for _, occ := range occs {
+			if occ.inWith() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasSyntaxErrors reports whether any indexed file had a preprocessing or
+// parsing problem in its last scan. A file that did not parse cleanly may be
+// missing names from the tree the semantic model sees.
+func (ix *Index) HasSyntaxErrors() bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for _, errs := range ix.errByURI {
+		if len(errs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // SetIncludeResolverFactory configures how SetFile resolves `include
 // directives: factory is called once per SetFile call to obtain a fresh
 // resolver instance (required -- see ResolverFactory's doc comment on why

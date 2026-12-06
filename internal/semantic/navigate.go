@@ -39,6 +39,11 @@ type navIndex struct {
 	// walked once per includer, giving a symbol of its own in each (LRM 22.4).
 	first map[refKey]any
 	same  map[any]any
+
+	// unknownMembers are the member selects, by member name, that the model
+	// could not say what they name ("h.x" with h of a type it does not know).
+	// A rename must keep them, since any of them may be a use.
+	unknownMembers map[string][]Location
 }
 
 // find is the representative of sym's group in same.
@@ -154,6 +159,57 @@ func (n *navIndex) at(uri string, line, character int) (navRef, bool) {
 	return navRef{}, false
 }
 
+// RenameLocations returns what a rename of the name under the cursor has to
+// rewrite: the references the model resolved, with the declaration, and the
+// member selects of the same name it could not resolve (see
+// navIndex.unknownMembers). A struct field, a plain name the model attributes
+// to another symbol and a member of another class are left out. ok is false
+// when the position is not on a name the model resolves.
+func (s *Service) RenameLocations(uri string, line, character int, name string) (locs []Location, ok bool) {
+	defer func() {
+		if recover() != nil {
+			locs, ok = nil, false
+		}
+	}()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	nav := s.navLocked()
+	ref, found := nav.at(uri, line, character)
+	if !found {
+		return nil, false
+	}
+	seen := map[Location]bool{}
+	for _, r := range nav.bySym[ref.sym] {
+		if !seen[r.loc] {
+			seen[r.loc] = true
+			locs = append(locs, r.loc)
+		}
+	}
+	for _, l := range nav.unknownMembers[name] {
+		if !seen[l] {
+			seen[l] = true
+			locs = append(locs, l)
+		}
+	}
+	slices.SortFunc(locs, compareLocations)
+	return locs, len(locs) > 0
+}
+
+// SymbolKindAt names the kind of the symbol the model resolves at the position
+// ("argument", "variable", ...), "" when it is not a symbol or is a definition.
+func (s *Service) SymbolKindAt(uri string, line, character int) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ref, found := s.navLocked().at(uri, line, character)
+	if !found {
+		return ""
+	}
+	if sym, isSym := ref.sym.(*sema.Symbol); isSym {
+		return sym.Kind.String()
+	}
+	return ""
+}
+
 func (s *Service) navLocked() *navIndex {
 	s.fileLocked("") // rebuild the model if the workspace changed
 	if s.nav != nil && s.navGen == s.gen {
@@ -165,6 +221,8 @@ func (s *Service) navLocked() *navIndex {
 		decls:  map[any]Location{},
 		first:  map[refKey]any{},
 		same:   map[any]any{},
+
+		unknownMembers: map[string][]Location{},
 	}
 	seen := map[refKey]bool{}
 	scopes := map[*sema.Scope]bool{}
@@ -301,8 +359,28 @@ func (w *navWalker) Visit(n ast.Node) ast.Visitor {
 		w.instantiation(n)
 	case *ast.Type:
 		w.typeName(n)
+	case *ast.MemberSelect:
+		w.member(n)
 	}
 	return next
+}
+
+// member records the member name of "x.member": the class or interface member
+// or hierarchical name it denotes (LRM 8.5, 23.6). A struct or union field is
+// not a symbol and is left out. One the model cannot resolve is remembered
+// by name (see navIndex.unknownMembers).
+func (w *navWalker) member(n *ast.MemberSelect) {
+	if n.Member == "" || n.MemberLine == 0 && n.MemberCharacter == 0 {
+		return
+	}
+	sym, known := w.b.s.model.MemberSymbol(w.scope, n)
+	loc := nameLocation(ast.Position{File: n.Pos().File, Line: n.MemberLine, Character: n.MemberCharacter}, n.Member)
+	switch {
+	case sym != nil:
+		w.b.add(loc, sym, false)
+	case !known && loc.URI != "":
+		w.b.nav.unknownMembers[n.Member] = append(w.b.nav.unknownMembers[n.Member], loc)
+	}
 }
 
 // use records a reference of length len(name) at p.
