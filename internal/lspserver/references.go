@@ -103,7 +103,10 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 	}
 	qualifier, hasQualifier := sv.QualifierAt(text, line, start)
 
-	locs := s.scopedOccurrences(s.tokensFor(params.TextDocument.URI, text), text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
+	locs, ok := s.semanticRenameLocations(params.TextDocument.URI, params.Position, word)
+	if !ok {
+		locs = s.scopedOccurrences(s.tokensFor(params.TextDocument.URI, text), text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
+	}
 	if len(locs) == 0 {
 		return nil, nil
 	}
@@ -113,4 +116,63 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 		changes[loc.URI] = append(changes[loc.URI], protocol.TextEdit{Range: loc.Range, NewText: params.NewName})
 	}
 	return &protocol.WorkspaceEdit{Changes: changes}, nil
+}
+
+// semanticRenameLocations answers rename from the semantic model, the same
+// resolution find-references uses, so the two agree. It is used only when
+// semanticNavigation is on and the model resolves the name, and it declines
+// (so the lexical search answers) whenever a missed or misattributed
+// reference would leave a stale name behind:
+//
+//   - a file did not parse cleanly, so the model may not hold all of its names;
+//   - the name is written in a "with" clause somewhere, where it is looked up
+//     in the object's class first (LRM 18.7) and the model's answer for it can
+//     be either symbol;
+//   - a location is not a token spelled word, so a position would be rewritten
+//     into the middle of other text.
+//
+// On top of the model's references it keeps the member selects of that name
+// the model could not resolve, and for a function or task argument the sites
+// that name it in a call (LRM 13.5), which the model does not record. Rename
+// writes to files, so it declines rather than returning a part.
+func (s *Server) semanticRenameLocations(uri string, pos protocol.Position, word string) ([]protocol.Location, bool) {
+	if !s.semanticNavigation() || s.index.HasSyntaxErrors() || s.index.HasWithClauseUse(word) {
+		return nil, false
+	}
+	line, character := int(pos.Line), int(pos.Character)
+	sem, ok := s.sem.RenameLocations(uri, line, character, word)
+	if !ok {
+		return nil, false
+	}
+	locs := toProtocolLocations(sem)
+	if s.sem.SymbolKindAt(uri, line, character) == "argument" {
+		locs = append(locs, formatLocations(s.index.NamedCallArgumentSites(word), word)...)
+	}
+	texts := map[string]string{}
+	seen := map[occKey]bool{}
+	out := locs[:0]
+	for _, l := range locs {
+		key := occKey{l.URI, int(l.Range.Start.Line), int(l.Range.Start.Character)}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if l.Range.Start.Line != l.Range.End.Line {
+			return nil, false
+		}
+		text, have := texts[l.URI]
+		if !have {
+			var found bool
+			if text, found = s.textForURI(l.URI); !found {
+				return nil, false
+			}
+			texts[l.URI] = text
+		}
+		got, start, found := sv.WordAt(text, int(l.Range.Start.Line), int(l.Range.Start.Character))
+		if !found || got != word || start != int(l.Range.Start.Character) {
+			return nil, false
+		}
+		out = append(out, l)
+	}
+	return out, true
 }
