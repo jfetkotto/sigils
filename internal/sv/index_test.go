@@ -2712,3 +2712,35 @@ func TestScopedOccurrencesKeepsUseBeforeSubprogramLocal(t *testing.T) {
 		t.Errorf("expected the declaration and the use before the local (lines 1, 3), got %v", a)
 	}
 }
+
+// The package member's references that must stay (LRM 26.3, 26.4, 23.9), and
+// the shadow cases that must go.
+func TestScopedOccurrencesPackageMemberLRMCases(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///pkg.sv", "package pa;\n  localparam int X = 1;\n  function int g();\n    return X;\n  endfunction\nendpackage\n")
+	// Module-local parameter hides a wildcard import (LRM 26.3): dropped.
+	ix.SetFile("file:///hide.sv", "module hide;\n  import pa::*;\n  localparam int X = 2;\n  localparam int A = X;\nendmodule\n")
+	// An explicit import names the member (LRM 26.3): kept.
+	ix.SetFile("file:///explicit.sv", "module explicit;\n  import pa::X;\n  localparam int B = X;\nendmodule\n")
+	// A port X hides the import, but the qualified use still reaches the member (LRM 26.4).
+	ix.SetFile("file:///both.sv", "module both(input int X);\n  import pa::*;\n  localparam int C = pa::X;\n  localparam int D = X;\nendmodule\n")
+	// A file reaching the package only through `include has no local X: kept.
+	ix.SetFile("file:///inc.sv", "`include \"pkg.sv\"\nmodule inc;\n  localparam int E = X;\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///pkg.sv", 1, 17, "X", "", false))
+	if p := got["file:///pkg.sv"]; len(p) != 2 || p[0] != 1 || p[1] != 3 {
+		t.Errorf("use inside a package function must stay (lines 1, 3), got %v", p)
+	}
+	if h := got["file:///hide.sv"]; len(h) != 0 {
+		t.Errorf("a local hiding the wildcard import must be dropped, got %v", h)
+	}
+	if e := got["file:///explicit.sv"]; len(e) != 2 {
+		t.Errorf("explicit import and its use must stay, got %v", e)
+	}
+	if b := got["file:///both.sv"]; len(b) != 1 || b[0] != 2 {
+		t.Errorf("only pa::X (line 2) reaches the member, got %v", b)
+	}
+	if i := got["file:///inc.sv"]; len(i) != 1 {
+		t.Errorf("an unresolved bare use must stay, got %v", i)
+	}
+}
