@@ -1599,14 +1599,63 @@ func (ix *Index) OccurrencesInFile(uri string, line, character int, word, qualif
 	}
 
 	var out []Location
+	locals := ix.subprogramLocalsLocked(container, uri, word)
 	for _, occ := range ix.occByName[word][uri] {
 		if !posWithinBounds(int(occ.line), int(occ.character), container.Line, container.Character, container.EndLine, container.EndCharacter) {
+			continue
+		}
+		if locals.hide(occ) {
 			continue
 		}
 		out = append(out, Location{URI: uri, Line: int(occ.line), Character: int(occ.character)})
 	}
 	out = append(out, ix.connectionOccurrencesInFileLocked(ref.uri, d, word, uri)...)
 	return append(out, ix.namedArgOccurrencesInFileLocked(ref.uri, d, container, word, uri)...)
+}
+
+// subprogramLocals are the locals and arguments of one name declared in the
+// functions and tasks of a file, for the container-wide searches below. Inside
+// a subprogram a use of the name denotes the local (the innermost scope wins,
+// LRM 23.9), not the container's member, once the local is declared. A use
+// before the declaration is kept: it is not provably the local.
+type subprogramLocals []struct{ decl, sub *Declaration }
+
+// subprogramLocalsLocked lists the locals of name in uri when the search is
+// over a container that is not itself a subprogram.
+func (ix *Index) subprogramLocalsLocked(container *Declaration, uri, name string) subprogramLocals {
+	if container.Kind == KindFunction || container.Kind == KindTask {
+		return nil
+	}
+	var out subprogramLocals
+	decls := ix.fileLocked(uri).decls
+	for _, r := range ix.byName[name] {
+		if r.uri != uri {
+			continue
+		}
+		d := &decls[r.idx]
+		switch d.Kind {
+		case KindVariable, KindParameter, KindArgument, KindTypedef:
+		default:
+			continue
+		}
+		if d.Parent < 0 {
+			continue
+		}
+		if sub := &decls[d.Parent]; sub.Kind == KindFunction || sub.Kind == KindTask {
+			out = append(out, struct{ decl, sub *Declaration }{d, sub})
+		}
+	}
+	return out
+}
+
+func (l subprogramLocals) hide(occ occurrence) bool {
+	for _, e := range l {
+		if posWithinBounds(int(occ.line), int(occ.character), e.sub.Line, e.sub.Character, e.sub.EndLine, e.sub.EndCharacter) &&
+			(int(occ.line) > e.decl.Line || int(occ.line) == e.decl.Line && int(occ.character) >= e.decl.Character) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ix *Index) namedArgOccurrencesInFileLocked(subURI string, d, sub *Declaration, word, uri string) []Location {
@@ -1727,6 +1776,7 @@ func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualif
 
 	var out []Location
 	conn := ix.connectionPositionsLocked(word, ref.uri)
+	locals := ix.subprogramLocalsLocked(container, ref.uri, word)
 	for _, occ := range ix.occByName[word][ref.uri] {
 		if !posWithinBounds(int(occ.line), int(occ.character), container.Line, container.Character, container.EndLine, container.EndCharacter) {
 			continue
@@ -1735,6 +1785,9 @@ func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualif
 		// port/parameter, not this declaration; connectionOccurrencesLocked
 		// re-adds the ones that really target it.
 		if conn[[2]int{int(occ.line), int(occ.character)}] {
+			continue
+		}
+		if locals.hide(occ) {
 			continue
 		}
 		out = append(out, Location{URI: ref.uri, Line: int(occ.line), Character: int(occ.character)})
@@ -2003,6 +2056,11 @@ func (ix *Index) containerScopeLocked(uri string, d *Declaration) (*Declaration,
 	parent := &ix.fileLocked(uri).decls[d.Parent]
 	if d.Kind == KindArgument {
 		return parent, parent.Kind == KindFunction || parent.Kind == KindTask
+	}
+	// A local declared in a function or task body is visible only inside it
+	// (LRM 6.21, 13.3, 23.9).
+	if parent.Kind == KindFunction || parent.Kind == KindTask {
+		return parent, true
 	}
 	if parent.Kind != KindModule && parent.Kind != KindInterface && parent.Kind != KindProgram {
 		return nil, false

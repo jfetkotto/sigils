@@ -542,6 +542,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			ext: newSubprogramExt(formatType(n.ReturnType), convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
+		walkSubprogramDecls(n.Prototype, n.Decls, uri, idx, buckets, impBuckets, connBuckets, links)
 
 	case *ast.Task:
 		idx := appendDecl(buckets, uri, Declaration{
@@ -553,6 +554,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			ext: newSubprogramExt("", convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
+		walkSubprogramDecls(n.Prototype, n.Decls, uri, idx, buckets, impBuckets, connBuckets, links)
 
 	case *ast.Typedef:
 		// Enum members are recorded parented to the typedef's OWN parent,
@@ -741,6 +743,19 @@ func appendArgDecls(buckets map[string][]Declaration, uri string, idx int, proto
 			TypeName: a.Type.Name,
 		})
 	}
+}
+
+// walkSubprogramDecls records the declarations at the head of a function or
+// task body, parented to the subprogram: local variables, parameters and
+// typedefs (LRM 13.3, 13.4). They are in the subprogram's scope and nowhere
+// else (LRM 6.21, 23.9). Declarations in a nested begin/fork block (LRM 9.3.1)
+// are scoped to that block, so svparse does not hoist them here and they stay
+// unindexed. A prototype has no body.
+func walkSubprogramDecls(prototype bool, decls []ast.Decl, uri string, idx int, buckets map[string][]Declaration, impBuckets map[string][]importDecl, connBuckets map[string][]connectionSite, links *[]memberLink) {
+	if prototype {
+		return
+	}
+	walkDecls(decls, uri, idx, buckets, impBuckets, connBuckets, links)
 }
 
 func convertArgs(args []ast.Arg) []Port {
