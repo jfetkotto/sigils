@@ -72,6 +72,17 @@ filelists:
   - path/to/top/filelist.f
 ```
 
+A workspace that builds the same sources two ways (an ASIC netlist and an FPGA prototype, say) can name the second build's filelists too, so the names only it declares still resolve:
+
+```yaml
+filelists:
+  - asic/top.f
+referenceFilelists:
+  - fpga/design.f
+```
+
+Files reached only through `referenceFilelists` are read so goto-definition, hover and completion find what they declare. Each is scanned under the `+define+` and `+incdir+` of its own filelist, so its conditional code follows its own build (an interface declared under `` `ifdef PROTOTYPE `` is there), and none of its defines reach the files of `filelists`. They are not part of the design the semantic model and diagnostics check: no diagnostics or lint for them (syntax errors show only while the file is open), and a file `filelists` also reaches stays in that view. Where both define a name, the design's declaration wins. The `` `ifdef `` code of the other build is not active in your view.
+
 Semantic diagnostics (unresolved modules, illegal assignments and drivers, duplicate definitions, and the other checks svparse's semantic model makes) are published a moment after the last edit, in addition to the immediate syntax errors. A file that does not parse shows only its syntax errors. To keep syntax errors only, set `semanticDiagnostics: false`.
 
 On a large workspace (where the whole pass takes more than about 0.3 s) a change is analysed for the changed file only, so its errors and lint findings appear in about a second on a million-line design; the whole workspace is re-checked about two seconds after you stop typing, which refreshes other files the change affected. When a big workspace is first opened, the open files are answered before the rest.

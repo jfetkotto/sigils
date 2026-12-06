@@ -22,6 +22,15 @@ type Config struct {
 	// they get resolved.
 	Filelists []string `yaml:"filelists"`
 
+	// ReferenceFilelists are filelists of a second build over the same
+	// sources (an FPGA prototype next to an ASIC netlist, say), relative to
+	// the workspace root. Their files are scanned so the names they declare
+	// resolve (goto-definition, hover, completion), each under the
+	// "+define+" and "+incdir+" of its own filelist. They are kept out of the
+	// semantic model and diagnostics, so their defines never change how the
+	// files of Filelists are read. A file Filelists reaches stays in that view.
+	ReferenceFilelists []string `yaml:"referenceFilelists,omitempty"`
+
 	// SemanticDiagnostics turns the semantic checks (unresolved names,
 	// illegal assignments, duplicate definitions and so on) on or off. They
 	// are on unless this is false: a workspace whose dependencies are not all

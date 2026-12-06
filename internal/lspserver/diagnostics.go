@@ -5,6 +5,7 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/jfetkotto/sigils/internal/document"
 	"github.com/jfetkotto/sigils/internal/sv"
 )
 
@@ -24,8 +25,19 @@ import (
 // flows through diagsByURI/touchedURIs like any other file. Logged
 // instead of silently dropped, so a broken +define+ isn't invisible.
 func (s *Server) publishDiagnostics(uris []string) {
-	s.publish(uris)
-	s.markDirty(uris)
+	// A reference file is not part of the design view: it has no semantic
+	// diagnostics, and its syntax errors are shown only while it is open.
+	var shown, design []string
+	for _, uri := range uris {
+		if !s.index.IsReference(uri) {
+			design = append(design, uri)
+			shown = append(shown, uri)
+		} else if _, open := s.docs.Get(document.URI(uri)); open {
+			shown = append(shown, uri)
+		}
+	}
+	s.publish(shown)
+	s.markDirty(design)
 	s.scheduleSemantic()
 }
 

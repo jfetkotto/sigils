@@ -25,6 +25,7 @@ import (
 // the file worth generating.
 type file struct {
 	Filelists           []string `yaml:"filelists"`
+	ReferenceFilelists  []string `yaml:"referenceFilelists"`
 	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
 	SemanticTokens      bool     `yaml:"semanticTokens"`
 	SemanticNavigation  bool     `yaml:"semanticNavigation"`

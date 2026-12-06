@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jfetkotto/sigils/internal/document"
+	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -51,6 +52,22 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		s.index.SetInitialMacros(nil)
 	}
 
+	// A reference file is scanned under the macros and include directories of
+	// the filelist that reached it, and stays out of the semantic model; see
+	// sv.FileScope.
+	s.index.ClearFileScopes()
+	references := 0
+	for _, file := range all {
+		if file.Reference {
+			references++
+			s.index.SetFileScope(pathToURI(file.LogicalPath), sv.FileScope{
+				Macros:         file.Defines,
+				IncludeFactory: newIncludeResolverFactory(file.IncludeDirs, s.includes),
+				Reference:      true,
+			})
+		}
+	}
+
 	// Reading and scanning are per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
 	// noticeably slow. On cancellation the returned file list can exceed
@@ -82,7 +99,11 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		indexed.Add(1)
 	})
 
-	s.log.Infof("indexed %d source file(s)", indexed.Load())
+	if references > 0 {
+		s.log.Infof("indexed %d source file(s) (%d from reference filelists)", indexed.Load(), references)
+	} else {
+		s.log.Infof("indexed %d source file(s)", indexed.Load())
+	}
 	return all
 }
 
