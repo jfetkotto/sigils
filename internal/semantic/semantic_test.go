@@ -136,6 +136,15 @@ func TestDiagnosticsIncludeUndeclaredNames(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsIncludeArgumentCount(t *testing.T) {
+	s := serviceFor(t, "file:///a.sv", "module m;\n  function int add(int a, int b); return a + b; endfunction\n  initial begin int r; r = add(1); r = add(1, 2); end\nendmodule\n")
+	byFile, _ := s.Diagnostics()
+	ds := byFile["file:///a.sv"]
+	if len(ds) != 1 || ds[0].Code != "argument-count" || ds[0].Range.Line != 2 {
+		t.Fatalf("got %+v", byFile)
+	}
+}
+
 const unusedSignal = "module m(input a, output b);\n  logic spare;\n  assign b = a;\nendmodule\n"
 
 func lintCodes(s *Service, uri string) map[string]bool {
