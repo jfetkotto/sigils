@@ -33,6 +33,49 @@ type navIndex struct {
 	byFile map[string][]navRef
 	bySym  map[any][]navRef
 	decls  map[any]Location
+
+	// first is the symbol each place was first recorded for, and same links
+	// symbols recorded for one place: text included in several files is
+	// walked once per includer, giving a symbol of its own in each (LRM 22.4).
+	first map[refKey]any
+	same  map[any]any
+}
+
+// find is the representative of sym's group in same.
+func (n *navIndex) find(sym any) any {
+	for {
+		p, ok := n.same[sym]
+		if !ok || p == sym {
+			return sym
+		}
+		sym = p
+	}
+}
+
+// merge makes the references of symbols that share a place one list, so a
+// name in included text answers with its uses in every includer.
+func (n *navIndex) merge() {
+	groups := map[any][]any{}
+	for sym := range n.same {
+		root := n.find(sym)
+		groups[root] = append(groups[root], sym)
+	}
+	for root, members := range groups {
+		members = append(members, root)
+		var all []navRef
+		dup := map[refKey]bool{}
+		for _, m := range members {
+			for _, r := range n.bySym[m] {
+				if k := (refKey{r.loc, r.decl}); !dup[k] {
+					dup[k] = true
+					all = append(all, r)
+				}
+			}
+		}
+		for _, m := range members {
+			n.bySym[m] = all
+		}
+	}
 }
 
 // Definition returns where the name at the position is declared, resolved by
@@ -120,6 +163,8 @@ func (s *Service) navLocked() *navIndex {
 		byFile: map[string][]navRef{},
 		bySym:  map[any][]navRef{},
 		decls:  map[any]Location{},
+		first:  map[refKey]any{},
+		same:   map[any]any{},
 	}
 	seen := map[refKey]bool{}
 	scopes := map[*sema.Scope]bool{}
@@ -140,6 +185,7 @@ func (s *Service) navLocked() *navIndex {
 		b.declare(us)
 		ast.Walk(&navWalker{b: b, scope: us}, f)
 	}
+	nav.merge()
 	for uri := range nav.byFile {
 		refs := nav.byFile[uri]
 		slices.SortFunc(refs, func(a, b navRef) int { return compareLocations(a.loc, b.loc) })
@@ -184,9 +230,13 @@ func (b *navBuilder) add(loc Location, sym any, decl bool) {
 	}
 	key := refKey{loc, decl}
 	if b.seen[key] {
+		if x, y := b.nav.find(sym), b.nav.find(b.nav.first[key]); x != y {
+			b.nav.same[x] = y
+		}
 		return
 	}
 	b.seen[key] = true
+	b.nav.first[key] = sym
 	r := navRef{loc: loc, sym: sym, decl: decl}
 	b.nav.byFile[loc.URI] = append(b.nav.byFile[loc.URI], r)
 	b.nav.bySym[sym] = append(b.nav.bySym[sym], r)

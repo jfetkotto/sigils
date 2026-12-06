@@ -2,6 +2,7 @@ package sv
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2634,8 +2635,8 @@ func TestSnapshotIncluded(t *testing.T) {
 	ix.recordDependencies("file:///x.svh", []string{"file:///y.svh"})
 	ix.recordDependencies("file:///y.svh", []string{"file:///x.svh"})
 	got := ix.Snapshot().Included
-	want := map[string]bool{"file:///b.svh": true, "file:///c.svh": true}
-	if len(got) != len(want) || !got["file:///b.svh"] || !got["file:///c.svh"] {
+	want := map[string][]string{"file:///b.svh": {"file:///a.sv"}, "file:///c.svh": {"file:///a.sv"}}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("Included = %v, want %v", got, want)
 	}
 }

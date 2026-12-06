@@ -290,7 +290,7 @@ func TestIncludedFileIsCheckedInItsIncluder(t *testing.T) {
 	pkg := parse("file:///pkg.sv", "package p;\ntypedef enum logic [1:0] {A, B} tag_e;\n`include \"hdr.svh\"\nendpackage\nmodule top; endmodule\n",
 		mapResolver{"hdr.svh": hdr})
 	standalone := parse("file:///hdr.svh", hdr, nil)
-	run := func(included map[string]bool) map[string][]string {
+	run := func(included map[string][]string) map[string][]string {
 		s := New(func() Snapshot {
 			return Snapshot{Files: []*ast.File{standalone, pkg}, Generation: 1, Included: included}
 		})
@@ -306,7 +306,55 @@ func TestIncludedFileIsCheckedInItsIncluder(t *testing.T) {
 	if got := run(nil)["file:///hdr.svh"]; len(got) == 0 {
 		t.Fatalf("standalone header should report tag_e as undeclared, got none")
 	}
-	if got := run(map[string]bool{"file:///hdr.svh": true}); len(got) != 0 {
+	if got := run(map[string][]string{"file:///hdr.svh": {"file:///pkg.sv"}}); len(got) != 0 {
 		t.Fatalf("header checked in its package should be clean, got %v", got)
+	}
+}
+
+// TestDescribeInIncludedFile answers hover inside a header from its includer's
+// tree, with the names that includer has in scope.
+func TestDescribeInIncludedFile(t *testing.T) {
+	const hdr = "localparam int W = 5;\nlogic [7:0] v;\nassign v = W;\n"
+	toks, _ := preprocessor.Preprocess("file:///m.sv", "module m;\n`include \"h.svh\"\nendmodule\n", mapResolver{"h.svh": hdr})
+	m, _ := parser.Parse("file:///m.sv", toks)
+	htoks, _ := preprocessor.Preprocess("file:///h.svh", hdr, nil)
+	h, _ := parser.Parse("file:///h.svh", htoks)
+	s := New(func() Snapshot {
+		return Snapshot{Files: []*ast.File{h, m}, Generation: 1,
+			Included: map[string][]string{"file:///h.svh": {"file:///m.sv"}}}
+	})
+	info, ok := s.Describe("file:///h.svh", 2, 11, "W")
+	if !ok || info.Expr == nil || info.Expr.Text != "W" || info.Expr.Type != "int" {
+		t.Fatalf("no info for W: %+v", info)
+	}
+	if _, ok := s.Describe("file:///h.svh", 9, 0, ""); ok {
+		t.Fatal("a position past the header's text should answer nothing")
+	}
+}
+
+// TestIncludedInTwoContexts checks a header in each includer: a name one
+// supplies and the other does not is reported once, and references to a name
+// the header declares reach both includers.
+func TestIncludedInTwoContexts(t *testing.T) {
+	const hdr = "logic hv;\nassign hv = ctx;\n"
+	res := mapResolver{"h.svh": hdr}
+	parse := func(uri, text string, r preprocessor.IncludeResolver) *ast.File {
+		toks, _ := preprocessor.Preprocess(uri, text, r)
+		f, _ := parser.Parse(uri, toks)
+		return f
+	}
+	a := parse("file:///a.sv", "module a;\nlogic ctx, o;\n`include \"h.svh\"\nassign o = hv;\nendmodule\n", res)
+	b := parse("file:///b.sv", "module b;\nlogic o;\n`include \"h.svh\"\nassign o = hv;\nendmodule\n", res)
+	s := New(func() Snapshot {
+		return Snapshot{Files: []*ast.File{parse("file:///h.svh", hdr, nil), a, b}, Generation: 1,
+			Included: map[string][]string{"file:///h.svh": {"file:///a.sv", "file:///b.sv"}}}
+	})
+	byFile, _ := s.Diagnostics()
+	if got := byFile["file:///h.svh"]; len(got) != 1 || !strings.Contains(got[0].Message, `"ctx"`) {
+		t.Fatalf("header diagnostics: %+v", byFile)
+	}
+	locs, ok := s.References("file:///h.svh", 0, 6, true)
+	if !ok || len(locs) != 4 || locs[0].URI != "file:///a.sv" || locs[1].URI != "file:///b.sv" {
+		t.Fatalf("references of hv: %v %v", ok, locs)
 	}
 }

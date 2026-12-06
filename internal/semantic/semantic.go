@@ -31,10 +31,11 @@ type Snapshot struct {
 	Files      []*ast.File
 	Directives []preprocessor.Comment
 	Generation uint64
-	// Included holds the paths of files another file includes. They are left
-	// out of the model: their text is part of the including file's tree, where
-	// it is checked against the names in scope there (LRM 22.4).
-	Included map[string]bool
+	// Included maps the path of each file another file includes to the files
+	// that include it (see sv.Snapshot). They are left out of the model: their
+	// text is part of the includer's tree, where it is checked against the
+	// names in scope there (LRM 22.4).
+	Included map[string][]string
 }
 
 // Source supplies the current Snapshot (see sv.Index.Snapshot).
@@ -51,6 +52,7 @@ type Service struct {
 	model      *sema.Model
 	files      map[string]*ast.File
 	directives []preprocessor.Comment
+	included   map[string][]string // see Snapshot.Included
 
 	// lint, if set, makes Diagnostics include the lint findings.
 	lint *lint.Config
@@ -112,11 +114,21 @@ func (s *Service) Describe(uri string, line, character int, word string) (info I
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	file := s.fileLocked(uri)
-	if file == nil {
-		return Info{}, false
+	var at found
+	if file != nil {
+		at = s.locate(file, uri, line, character, false)
+	} else {
+		// An included file is part of its includers' trees: find the
+		// position in the first one that has text there.
+		for _, inc := range s.included[uri] {
+			if f := s.files[inc]; f != nil {
+				if at = s.locate(f, uri, line, character, true); at.hit {
+					break
+				}
+			}
+		}
 	}
-	at := s.locate(file, uri, line, character)
-	if at.scope == nil {
+	if at.scope == nil || (file == nil && !at.hit) {
 		return Info{}, false
 	}
 	// Inside an expression the expression answers for its names (a member
@@ -182,14 +194,14 @@ func (s *Service) fileLocked(uri string) *ast.File {
 		comp := sema.NewCompilation(sema.Options{})
 		byURI := make(map[string]*ast.File, len(files))
 		for _, f := range files {
-			if snap.Included[f.Path] {
+			if len(snap.Included[f.Path]) > 0 {
 				continue
 			}
 			comp.AddFile(f)
 			byURI[f.Path] = f
 		}
 		s.comp, s.model, s.files, s.gen, s.built = comp, comp.Model(), byURI, gen, true
-		s.directives = snap.Directives
+		s.directives, s.included = snap.Directives, snap.Included
 		s.diagsOK = false
 	}
 	return s.files[uri]
@@ -318,15 +330,16 @@ type found struct {
 	scope  *sema.Scope
 	path   []ast.Expr
 	assign *ast.Assign // the innermost assignment around the position
+	hit    bool        // a node of the file itself holds the position
 }
 
 // locate finds the innermost scope and the expression chain at a position by
 // walking the tree down every node that contains it. Children are visited
 // after their parent, so the last node recorded is the deepest.
-func (s *Service) locate(f *ast.File, uri string, line, character int) found {
+func (s *Service) locate(f *ast.File, uri string, line, character int, through bool) found {
 	us, _ := s.model.UnitScope(f.Path)
 	res := &found{scope: us}
-	ast.Walk(&locator{model: s.model, uri: uri, line: line, char: character, res: res, scope: us}, f)
+	ast.Walk(&locator{model: s.model, uri: uri, line: line, char: character, res: res, scope: us, through: through}, f)
 	return *res
 }
 
@@ -339,6 +352,10 @@ type locator struct {
 	scope  *sema.Scope
 	path   []ast.Expr
 	assign *ast.Assign
+
+	// through makes the walk pass over nodes written in other files, as when
+	// uri is included in the tree being walked: only nodes in uri are matched.
+	through bool
 }
 
 func (w *locator) contains(p ast.Position) bool {
@@ -357,6 +374,15 @@ func (w *locator) Visit(n ast.Node) ast.Visitor {
 	if _, isFile := n.(*ast.File); isFile {
 		return w
 	}
+	if p := n.Pos(); w.through && p.File != w.uri {
+		// Another file's text: its scope still encloses what follows, but it
+		// can't hold the position.
+		next := *w
+		if sc, ok := w.model.ScopeOf(n); ok {
+			next.scope = sc
+		}
+		return &next
+	}
 	if !w.contains(n.Pos()) {
 		return nil
 	}
@@ -370,7 +396,7 @@ func (w *locator) Visit(n ast.Node) ast.Visitor {
 	if a, ok := n.(*ast.Assign); ok {
 		next.assign = a
 	}
-	*w.res = found{scope: next.scope, path: next.path, assign: next.assign}
+	*w.res = found{scope: next.scope, path: next.path, assign: next.assign, hit: true}
 	return &next
 }
 
