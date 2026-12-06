@@ -962,8 +962,18 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		return s
 	}
 
+	// withEnd is the index of the token that closes the "with" clause being
+	// walked, or -1 outside one. Names in a randomize "with" constraint block
+	// or an array method's "with" expression are looked up in the object's
+	// class before the enclosing scope (LRM 18.7), so a bare name there is
+	// not provably the enclosing scope's declaration.
+	withEnd := -1
+
 	out := make([]Occurrence, 0, len(toks))
 	for i, t := range toks {
+		if t.Kind == svtoken.KindKeyword && t.Text == "with" && i > withEnd {
+			withEnd = withClauseEnd(toks, i+1)
+		}
 		if t.Kind != svtoken.KindIdent && t.Kind != svtoken.KindKeyword && t.Kind != svtoken.KindSystemIdent {
 			continue
 		}
@@ -975,9 +985,17 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		// connection (".clk(sig)") records no receiver, having no
 		// identifier before its dot; a hierarchical reference
 		// ("u_inst.sig") records one, harmlessly, since it simply won't
-		// resolve to a struct type later.
-		if i >= 2 && toks[i-1].Kind == svtoken.KindDot && toks[i-2].Kind == svtoken.KindIdent {
-			occ.Receiver = intern(toks[i-2].Text)
+		// resolve to a struct type later. "this.x" and "super.x" record
+		// the keyword (LRM 8.11, 8.15). A select or call result before
+		// the dot ("a[i].x", "f().x") records ReceiverUnknown, so such a
+		// member select is never mistaken for a bare use.
+		if i >= 2 && toks[i-1].Kind == svtoken.KindDot {
+			switch prev := toks[i-2]; {
+			case prev.Kind == svtoken.KindIdent, prev.Kind == svtoken.KindKeyword && (prev.Text == "this" || prev.Text == "super"):
+				occ.Receiver = intern(prev.Text)
+			case prev.Kind == svtoken.KindRParen, prev.Kind == svtoken.KindRBrack:
+				occ.Receiver = ReceiverUnknown
+			}
 		}
 		// Occurrence.NamedArg: "(.name(" or ", .name(".
 		if i >= 2 && i+1 < len(toks) && toks[i-1].Kind == svtoken.KindDot &&
@@ -987,14 +1005,78 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		}
 		// Occurrence.Qualifier: "pkg::name" records "pkg" the same way.
 		// "$unit::name" lexes "$unit" as a system identifier and is
-		// recorded too, so it is never mistaken for a bare use.
-		if i >= 2 && toks[i-1].Kind == svtoken.KindColonColon &&
-			(toks[i-2].Kind == svtoken.KindIdent || toks[i-2].Kind == svtoken.KindSystemIdent) {
-			occ.Qualifier = intern(toks[i-2].Text)
+		// recorded too, so it is never mistaken for a bare use, and so are
+		// "super::", "this::" and "local::" (LRM 8.15, 8.23, 18.7.1) and a
+		// parameterized class scope, "C#(8)::name", which records "C".
+		if i >= 2 && toks[i-1].Kind == svtoken.KindColonColon {
+			switch prev := toks[i-2]; {
+			case prev.Kind == svtoken.KindIdent, prev.Kind == svtoken.KindSystemIdent,
+				prev.Kind == svtoken.KindKeyword && (prev.Text == "super" || prev.Text == "this" || prev.Text == "local"):
+				occ.Qualifier = intern(prev.Text)
+			case prev.Kind == svtoken.KindRParen:
+				if c := specialisedClassAt(toks, i-2); c != "" {
+					occ.Qualifier = intern(c)
+				}
+			}
 		}
+		occ.InWith = i <= withEnd
 		out = append(out, occ)
 	}
 	return out
+}
+
+// withClauseEnd returns the index of the last token of the "with" clause whose
+// first token after the keyword is toks[from]: a parenthesised expression
+// and/or a braced constraint block, as in "randomize(v) with (a) { a < v; }".
+// It is from-1 when no group follows.
+func withClauseEnd(toks []svtoken.Token, from int) int {
+	end := from - 1
+	for from < len(toks) && (toks[from].Kind == svtoken.KindLParen || toks[from].Kind == svtoken.KindLBrace) {
+		open, closeKind := toks[from].Kind, svtoken.KindRParen
+		if open == svtoken.KindLBrace {
+			closeKind = svtoken.KindRBrace
+		}
+		depth := 0
+		j := from
+		for ; j < len(toks); j++ {
+			switch toks[j].Kind {
+			case open:
+				depth++
+			case closeKind:
+				depth--
+			}
+			if depth == 0 {
+				break
+			}
+		}
+		if j >= len(toks) {
+			return len(toks) - 1
+		}
+		end, from = j, j+1
+	}
+	return end
+}
+
+// specialisedClassAt returns the class name of "C#(...)" whose closing
+// parenthesis is toks[rparen], or "" when the group is not a parameter value
+// list.
+func specialisedClassAt(toks []svtoken.Token, rparen int) string {
+	depth := 0
+	for j := rparen; j >= 0; j-- {
+		switch toks[j].Kind {
+		case svtoken.KindRParen:
+			depth++
+		case svtoken.KindLParen:
+			depth--
+		}
+		if depth == 0 {
+			if j >= 2 && toks[j-1].Kind == svtoken.KindHash && toks[j-2].Kind == svtoken.KindIdent {
+				return toks[j-2].Text
+			}
+			return ""
+		}
+	}
+	return ""
 }
 
 // isIdentChar defers to svparse/token rather than defining a rule of its

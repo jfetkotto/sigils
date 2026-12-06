@@ -2641,6 +2641,122 @@ func TestSnapshotIncluded(t *testing.T) {
 	}
 }
 
+// classMemberLines returns the 0-based lines of the occurrences of the class
+// member x queried at (line, char) of uri, per file.
+func classMemberLines(ix *Index, uri string, line, char int) map[string][]int {
+	return pkgMemberLines(ix.ScopedOccurrences(uri, line, char, "x", "", false))
+}
+
+const classBase = "class c;\n  int x;\n  function void set(int x);\n    this.x = x;\n  endfunction\nendclass\n"
+
+// A class member is reached by "h.x", "this.x" and "C::x" (LRM 8.5, 8.11,
+// 8.23), but not through a package, the compilation unit, a module port name
+// or a local that hides it (LRM 23.3.2, 26.4, 23.9).
+func TestScopedOccurrencesClassMemberDropsProvablyUnrelated(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", classBase)
+	ix.SetFile("file:///other.sv", "package p;\n  int x;\nendpackage\n"+
+		"module leaf(input logic x);\n  assign x = 1'b0;\nendmodule\n"+
+		"module top;\n  leaf u(.x(1'b0));\n  int y = p::x;\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	// Kept: the declaration (1), the method's own argument is a different
+	// symbol (2, 3 dropped by the argument shadow) and "this.x" (3, receiver).
+	if c := got["file:///c.sv"]; len(c) != 2 || c[0] != 1 || c[1] != 3 {
+		t.Errorf("class file: want the declaration and this.x (lines 1, 3), got %v", c)
+	}
+	// The package member, the module port, and the connection are not it.
+	if o := got["file:///other.sv"]; len(o) != 0 {
+		t.Errorf("unrelated x must be dropped, got %v", o)
+	}
+}
+
+// "h.x", "C::x", "Derived::x" and "super.x" can denote the member and are kept
+// (LRM 8.5, 8.13, 8.15, 8.23).
+func TestScopedOccurrencesClassMemberKeepsPossibleReferences(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  static int x;\nendclass\nclass d extends c;\n  function void f();\n    x = 1;\n    super.x = 2;\n  endfunction\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  c h = new;\n  int x;\n  initial begin\n    h.x = 1;\n    c::x = 2;\n    d::x = 3;\n    h.arr[0].x = 4;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 13)
+	if c := got["file:///c.sv"]; len(c) != 3 || c[0] != 1 || c[1] != 5 || c[2] != 6 {
+		t.Errorf("subclass uses (inherited bare x, super.x) must stay, got %v", c)
+	}
+	// Lines 4 to 7 of m.sv: h.x, c::x, d::x and a select through an element.
+	// The module's own "int x;" (line 2) is not a use of the member.
+	m := got["file:///m.sv"]
+	want := map[int]bool{4: true, 5: true, 6: true, 7: true}
+	for _, l := range m {
+		if !want[l] {
+			t.Errorf("unexpected m.sv line %d", l)
+		}
+		delete(want, l)
+	}
+	if len(want) != 0 {
+		t.Errorf("missed m.sv uses on lines %v, got %v", want, m)
+	}
+}
+
+// Inside a subclass the inherited member is found before any enclosing
+// declaration (LRM 8.13, 23.9), so an outer same-named declaration does not
+// hide it. The same holds in an out-of-block method (LRM 8.24).
+func TestScopedOccurrencesClassMemberKeepsInheritedUseUnderOuterDeclaration(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  int x;\n  extern function void m();\nendclass\n")
+	ix.SetFile("file:///d.sv", "module w;\n  int x;\n  class d extends c;\n    function void f();\n      x = 1;\n    endfunction\n  endclass\nendmodule\n"+
+		"function void c::m();\n  x = 2;\nendfunction\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	if d := got["file:///d.sv"]; len(d) != 2 || d[0] != 4 || d[1] != 9 {
+		t.Errorf("inherited x in d.f and the out-of-block c::m must stay (lines 4, 9), got %v", d)
+	}
+}
+
+// A class that cannot derive from the target's, declaring its own x, hides
+// nothing of it (LRM 8.5); a method there is not a use.
+func TestScopedOccurrencesClassMemberDropsUnrelatedClass(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  int x;\nendclass\n")
+	ix.SetFile("file:///k.sv", "class k;\n  int x;\n  function void f();\n    x = 1;\n  endfunction\nendclass\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	if k := got["file:///k.sv"]; len(k) != 0 {
+		t.Errorf("an unrelated class's x must be dropped, got %v", k)
+	}
+}
+
+// A name in a randomize "with" block is looked up in the object's class first
+// (LRM 18.7), so a local of the same name does not prove it is the local.
+func TestScopedOccurrencesClassMemberKeepsNameInWithBlock(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  rand int x;\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  int x;\n  c h = new;\n  initial begin\n    void'(h.randomize() with { x > 0; });\n    x = 1;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 11)
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 4 {
+		t.Errorf("only the name in the with block (line 4) may be the member, got %v", m)
+	}
+}
+
+// A parameterized class scope, "C#(8)::x", is a class qualifier (LRM 8.25),
+// and "$unit::x" is not one (LRM 3.12.1).
+func TestScopedOccurrencesClassMemberParameterizedScope(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c #(int W = 1);\n  static int x;\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  int x;\n  initial begin\n    c#(8)::x = 1;\n    $unit::x = 2;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 13)
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 3 {
+		t.Errorf("only c#(8)::x (line 3) may be the member, got %v", m)
+	}
+}
+
+// A class parameter is named by "C#(.P(1))" (LRM 8.25), which the index also
+// records as a named connection, so it is kept for a parameter target.
+func TestScopedOccurrencesClassParameterKeepsNamedOverride(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c #(int P = 1);\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  c #(.P(4)) h;\nendmodule\n")
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///c.sv", 0, 14, "P", "", false))
+	if m := got["file:///m.sv"]; len(m) != 1 {
+		t.Errorf("the override name must stay, got %v", m)
+	}
+}
+
 // A local declared in a function or task body is visible only in that
 // subprogram (LRM 6.21, 13.3, 23.9), so its references are the uses inside it.
 func TestScopedOccurrencesSubprogramLocalRestrictedToSubprogram(t *testing.T) {

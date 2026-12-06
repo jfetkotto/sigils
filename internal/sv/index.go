@@ -69,10 +69,17 @@ type Occurrence struct {
 	// ", .Name(": the shape of a named port connection or of a named
 	// argument in a function/task call, which the index can't otherwise
 	// tell apart from an ordinary use once the text is gone.
-	NamedArg  bool
+	NamedArg bool
+	// InWith is set for an identifier inside a "with" clause, whose names are
+	// looked up in the object's class first (LRM 18.7).
+	InWith    bool
 	Line      int
 	Character int
 }
+
+// ReceiverUnknown is the Receiver of a member select whose left side is not a
+// plain name: "a[i].x" or "f().x".
+const ReceiverUnknown = "."
 
 // occurrence is how the index stores an Occurrence: occByName is keyed by
 // the name, so the name itself isn't repeated, and Receiver, Qualifier and
@@ -93,6 +100,7 @@ const (
 	occReceiver
 	occQualifier
 	occNamedArg
+	occWith // a plain identifier inside a "with" clause
 )
 
 func (o Occurrence) stored() occurrence {
@@ -104,6 +112,8 @@ func (o Occurrence) stored() occurrence {
 		s.kind, s.prefix = occQualifier, o.Qualifier
 	case o.NamedArg:
 		s.kind = occNamedArg
+	case o.InWith:
+		s.kind = occWith
 	}
 	return s
 }
@@ -123,6 +133,10 @@ func (o occurrence) qualifier() string {
 	}
 	return ""
 }
+
+// inWith is Occurrence.InWith for an occurrence with no receiver, qualifier or
+// named-argument shape.
+func (o occurrence) inWith() bool { return o.kind == occWith }
 
 // namedArg is Occurrence.NamedArg.
 func (o occurrence) namedArg() bool { return o.kind == occNamedArg }
@@ -1743,18 +1757,16 @@ func (ix *Index) occurrencesLocked(name string) []Location {
 //     restricted to that subprogram's span, UNION every "(.name(" site
 //     elsewhere that isn't a port connection, since a call may name the
 //     argument (see namedArgOccurrencesLocked).
-//   - If it resolves to a package member or a file-scope declaration,
-//     the search stays workspace-wide (either can be referenced from
-//     another file, via pkg::name/import or `include/$unit) but
+//   - If it resolves to a function/task local, the search is restricted to
+//     that subprogram's span (LRM 13.3, 23.9).
+//   - If it resolves to a package member, a class member or a file-scope
+//     declaration, the search stays workspace-wide (each can be
+//     referenced from another file: pkg::name or an import, Class::name,
+//     a handle, an inherited bare name, `include or $unit) but
 //     occurrences that provably cannot denote it are dropped (see
 //     filteredOccurrencesLocked): a blacklist, so anything ambiguous
 //     is kept.
-//   - Otherwise (a class member) the search stays workspace-wide,
-//     because such a symbol might legitimately be referenced from another
-//     file via a Class::name qualifier, an inherited bare name or a
-//     handle -- and this lexical index can't tell those cases apart from
-//     "just doesn't happen elsewhere", so it doesn't risk silently
-//     dropping a real reference.
+//   - Otherwise the search stays workspace-wide.
 func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualifier string, hasQualifier bool) []Location {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -1859,7 +1871,11 @@ func (ix *Index) filtersUnrelatedLocked(ref declRef, d *Declaration) bool {
 	if IsGloballyReferenceable(d.Kind) {
 		return false
 	}
-	return d.Parent == -1 || ix.fileLocked(ref.uri).decls[d.Parent].Kind == KindPackage
+	if d.Parent == -1 {
+		return true
+	}
+	k := ix.fileLocked(ref.uri).decls[d.Parent].Kind
+	return k == KindPackage || k == KindClass
 }
 
 // filteredOccurrencesLocked returns the workspace-wide occurrences of
@@ -1932,6 +1948,12 @@ type occurrenceFilter struct {
 	// qualMemo[q] caches qualifiedElsewhere(q).
 	qualMemo map[string]bool
 
+	// class is the target's class when it is a class member ("" otherwise),
+	// with the member's kind: a class member is reached by more routes than a
+	// package member, so several rules differ (see keep and shadowed).
+	class       string
+	classMember Kind
+
 	qURI          string
 	qLine, qChar  int
 	declURI       string
@@ -1954,6 +1976,11 @@ func (ix *Index) newOccurrenceFilterLocked(name string, refs []declRef, primary 
 		declLine:      d.Line,
 		declCharacter: d.Character,
 	}
+	if d.Parent != -1 {
+		if p := &ix.fileLocked(primary.uri).decls[d.Parent]; p.Kind == KindClass {
+			f.class, f.classMember = p.Name, d.Kind
+		}
+	}
 	for _, r := range refs {
 		f.targets[r] = true
 	}
@@ -1972,8 +1999,15 @@ func (f *occurrenceFilter) keep(uri string, occ occurrence, conn map[[2]int]bool
 	if f.isAnchor(uri, occ) {
 		return true
 	}
-	if conn[[2]int{int(occ.line), int(occ.character)}] {
+	// A named connection site names the port or parameter of the instantiated
+	// module (LRM 23.3.2), never a class member. A parameterized class's
+	// "C#(.P(1))" does name a class parameter (LRM 8.25), so it stays when the
+	// target is one.
+	if conn[[2]int{int(occ.line), int(occ.character)}] && !(f.class != "" && f.classMember == KindParameter) {
 		return false
+	}
+	if f.class != "" {
+		return f.keepClassMember(uri, occ)
 	}
 	if occ.receiver() != "" {
 		return false
@@ -1982,6 +2016,40 @@ func (f *occurrenceFilter) keep(uri string, occ occurrence, conn map[[2]int]bool
 		return !f.qualifiedElsewhere(occ.qualifier())
 	}
 	return !f.shadowed(uri, occ)
+}
+
+// keepClassMember is keep for a class member target (LRM 8.5). A member
+// select is kept: "h.x" and "this.x" (LRM 8.11) reach it through an object
+// whose class is not known here. A scope-resolved use is dropped only when
+// the scope is the compilation unit or a package, which hold no class members
+// (LRM 8.23, 26.4): "C::x", "Derived::x" and "super::x" stay. A bare use is
+// dropped only when a local declaration provably hides the member (see
+// shadowed).
+func (f *occurrenceFilter) keepClassMember(uri string, occ occurrence) bool {
+	if occ.receiver() != "" {
+		return true
+	}
+	if q := occ.qualifier(); q != "" {
+		return !f.packageOnly(q)
+	}
+	return !f.shadowed(uri, occ)
+}
+
+// packageOnly reports whether q names the compilation unit or only packages.
+func (f *occurrenceFilter) packageOnly(q string) bool {
+	if q == "$unit" {
+		return true
+	}
+	refs := f.ix.byName[q]
+	if len(refs) == 0 {
+		return false
+	}
+	for _, r := range refs {
+		if f.ix.fileLocked(r.uri).decls[r.idx].Kind != KindPackage {
+			return false
+		}
+	}
+	return true
 }
 
 // isAnchor reports whether occ is the query position or the target's own
@@ -2027,6 +2095,11 @@ func (f *occurrenceFilter) shadowed(uri string, occ occurrence) bool {
 	if len(cands) == 0 {
 		return false
 	}
+	if f.class != "" && occ.inWith() {
+		// A name in a "with" clause is looked up in the object's class
+		// before the enclosing scope (LRM 18.7).
+		return false
+	}
 	decls := f.ix.fileLocked(uri).decls
 	scope := -1
 	for _, i := range cands {
@@ -2042,6 +2115,50 @@ func (f *occurrenceFilter) shadowed(uri string, occ occurrence) bool {
 		if decls[i].Parent == scope && f.targets[declRef{uri: uri, idx: i}] {
 			return false
 		}
+	}
+	if f.class != "" {
+		return f.hidesClassMember(decls, scope, occ)
+	}
+	return true
+}
+
+// hidesClassMember reports whether scope, the innermost scope that declares
+// the name and not as the target, proves a bare occ does not denote the class
+// member (LRM 23.9, 8.13, 8.24).
+//
+// Inside a class that is, derives from or might derive from the target's, or
+// in an out-of-block method of one, the inherited member is found before any
+// enclosing scope, so an outer declaration proves nothing: scope must lie
+// within every such class. A method's own local or argument (the "this.x = x"
+// shape) does hide the member. When scope is a class declaring the name
+// itself, that declaration hides an inherited property; for a method it may
+// be an override (LRM 8.20), so it is kept unless the class cannot derive from
+// the target's.
+func (f *occurrenceFilter) hidesClassMember(decls []Declaration, scope int, occ occurrence) bool {
+	s := &decls[scope]
+	for i := range decls {
+		e := &decls[i]
+		var name string
+		switch {
+		case e.Kind == KindClass:
+			name = e.Name
+		case (e.Kind == KindFunction || e.Kind == KindTask) && e.ClassScope != "":
+			name = e.ClassScope
+		default:
+			continue
+		}
+		if i == scope || !posWithin(e, int(occ.line), int(occ.character)) {
+			continue
+		}
+		if !f.ix.derivesLocked(name, f.class) {
+			continue
+		}
+		if !narrower(s, e) {
+			return false // scope is outside a class that may inherit the member
+		}
+	}
+	if s.Kind == KindClass && (f.classMember == KindFunction || f.classMember == KindTask) {
+		return !f.ix.derivesLocked(s.Name, f.class)
 	}
 	return true
 }
