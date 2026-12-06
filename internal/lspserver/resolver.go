@@ -66,20 +66,15 @@ func (c *includeCache) Invalidate() {
 	c.mu.Unlock()
 }
 
-// lookup returns the text of the include previously found for key, or ok false
-// if it was not found, is stale, or can no longer be read.
-func (c *includeCache) lookup(key includeKey) (path, text string, ok bool) {
+// lookup returns where the include for key was found, if that was recently.
+func (c *includeCache) lookup(key includeKey) (path string, ok bool) {
 	c.mu.RLock()
 	f, found := c.resolved[key]
 	c.mu.RUnlock()
 	if !found || c.now().Sub(f.at) > resolutionTTL {
-		return "", "", false
+		return "", false
 	}
-	text, err := c.read(f.path)
-	if err != nil {
-		return "", "", false
-	}
-	return f.path, text, true
+	return f.path, true
 }
 
 // remember records that key was found at path.
@@ -132,9 +127,30 @@ type includeResolver struct {
 	seen     map[string]bool
 	cache    *includeCache              // nil: no caching
 	memo     map[includeKey]memoInclude // what this scan has already resolved
+	texts    map[string]string          // the header at each path, as this scan read it
 }
 
 type memoInclude struct{ uri, text string }
+
+// read returns the text of the header at path, checking it on disk once per
+// scan however many places include it.
+func (r *includeResolver) read(path string) (string, error) {
+	if r.cache == nil {
+		data, err := os.ReadFile(path)
+		return string(data), err
+	}
+	if text, ok := r.texts[path]; ok {
+		return text, nil
+	}
+	text, err := r.cache.read(path)
+	if err == nil {
+		if r.texts == nil {
+			r.texts = make(map[string]string)
+		}
+		r.texts[path] = text
+	}
+	return text, err
+}
 
 // newIncludeResolverFactory returns a sv.ResolverFactory that builds a
 // fresh includeResolver, configured with incdirs, on every call.
@@ -170,10 +186,12 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 		return m.text, m.uri, nil
 	}
 	if r.cache != nil {
-		if path, text, ok := r.cache.lookup(key); ok {
-			uri := r.note(path)
-			r.remember(key, uri, text)
-			return text, uri, nil
+		if path, ok := r.cache.lookup(key); ok {
+			if text, err := r.read(path); err == nil {
+				uri := r.note(path)
+				r.remember(key, uri, text)
+				return text, uri, nil
+			}
 		}
 	}
 
@@ -189,15 +207,7 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 		}
 		tried = append(tried, candidate)
 
-		var data []byte
-		var readErr error
-		if r.cache != nil {
-			var text string
-			text, readErr = r.cache.read(candidate)
-			data = []byte(text)
-		} else {
-			data, readErr = os.ReadFile(candidate)
-		}
+		text, readErr := r.read(candidate)
 		if readErr != nil {
 			if filepath.IsAbs(includedPath) {
 				break // an absolute path has exactly one candidate to try
@@ -221,8 +231,8 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 			r.cache.remember(key, candidate)
 		}
 		uri := r.note(candidate)
-		r.remember(key, uri, string(data))
-		return string(data), uri, nil
+		r.remember(key, uri, text)
+		return text, uri, nil
 	}
 
 	return "", "", fmt.Errorf("could not find %q (tried: %v)", includedPath, tried)
