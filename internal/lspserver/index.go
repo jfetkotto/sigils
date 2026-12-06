@@ -43,7 +43,8 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	}
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
-		s.index.SetIncludeResolverFactory(newIncludeResolverFactory(fp.IncludeDirs()))
+		s.includes.Invalidate()
+		s.index.SetIncludeResolverFactory(newIncludeResolverFactory(fp.IncludeDirs(), s.includes))
 		s.index.SetInitialMacros(fp.Defines())
 	} else {
 		s.index.SetIncludeResolverFactory(nil)

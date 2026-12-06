@@ -293,7 +293,7 @@ func BenchmarkDefinitionWideModule(b *testing.B) {
 func BenchmarkCascadeHeaderSave(b *testing.B) {
 	dir := b.TempDir()
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	hdr := filepath.Join(dir, "hdr.svh")
 	if err := os.WriteFile(hdr, []byte("typedef logic [7:0] byte_t;\n"), 0o644); err != nil {
 		b.Fatal(err)

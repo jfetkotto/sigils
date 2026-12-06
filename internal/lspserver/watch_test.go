@@ -233,7 +233,7 @@ func TestWatchFilesCascadesToDependentsOfAChangedInclude(t *testing.T) {
 	writeFileT(t, defsPath, "`define ENABLE_FOO\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define ENABLE_FOO\n")
 	s.index.SetFile(pathToURI(topPath), "`include \"defs.svh\"\n`ifdef ENABLE_FOO\nmodule foo_only; endmodule\n`endif\n")
 
@@ -283,7 +283,7 @@ func TestWatchFilesCascadePublishesDiagnosticsForDependent(t *testing.T) {
 	s := newTestServer()
 	var notifications threadSafeNotifications
 	s.setNotify(notifications.notify)
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define VALID_MODE\n")
 	s.index.SetFile(pathToURI(topPath), topText)
 
@@ -331,7 +331,7 @@ func TestWatchFilesCascadeReindexesOpenDependent(t *testing.T) {
 	writeFileT(t, defsPath, "`define ENABLE_FOO\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define ENABLE_FOO\n")
 	s.index.SetFile(pathToURI(topPath), topText)
 	s.docs.Open(document.URI(pathToURI(topPath)), "systemverilog", 1, topText)
@@ -497,7 +497,7 @@ func TestCascadeReindexDependentsStopsWhenCancelled(t *testing.T) {
 	writeFileT(t, dep, "`include \"hdr.svh\"\nmodule old_name;\nendmodule\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(dep), "`include \"hdr.svh\"\nmodule old_name;\nendmodule\n")
 	writeFileT(t, dep, "`include \"hdr.svh\"\nmodule new_name;\nendmodule\n")
 	changed := []string{pathToURI(hdr)}

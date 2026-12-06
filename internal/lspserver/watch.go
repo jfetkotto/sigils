@@ -123,6 +123,10 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 				continue
 			}
 
+			if event.Op&(fsnotify.Create|fsnotify.Remove|fsnotify.Rename) != 0 {
+				s.includes.Invalidate() // a header may have appeared or gone
+			}
+
 			if filelistSet[event.Name] {
 				if !rebuildPending {
 					s.log.Infof("filelist %s changed on disk; rescanning the workspace shortly", event.Name)
