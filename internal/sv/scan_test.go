@@ -327,26 +327,33 @@ endfunction
 	}
 }
 
-func TestScanDeclarationsFunctionBodyLocalsAreNotTracked(t *testing.T) {
-	// svparse's parser is declaration-grade: a function/task body is
-	// recognized and skipped, never parsed (see svparse/parser's design
-	// doc). A typedef or variable declared inside one is therefore
-	// invisible to this package -- a known, deliberate limitation, not a
-	// bug, worth pinning explicitly now that the engine behind Scan
-	// actually parses bodies at all (sigils's own prior tokenizer never
-	// looked inside a body either, so this isn't a regression).
+// TestScanDeclarationsFunctionBodyLocals records the declarations at the head
+// of a subprogram body, parented to it (LRM 13.3, 13.4). Declarations in a
+// nested block (LRM 9.3.1) are scoped to that block and are not recorded, and
+// a prototype has no body.
+func TestScanDeclarationsFunctionBodyLocals(t *testing.T) {
 	src := `function automatic void foo();
   typedef int inner_t;
   int local_var;
+  begin
+    int block_var;
+  end
 endfunction
+extern function void proto();
 `
 	decls := ScanDeclarations("test.sv", src)
-	for _, d := range decls {
-		if d.Name == "inner_t" || d.Name == "local_var" {
-			t.Fatalf("expected function-body-local declarations to stay untracked, found %+v", d)
+	foo := findDecl(t, decls, "foo")
+	for _, name := range []string{"inner_t", "local_var"} {
+		d := findDecl(t, decls, name)
+		if d.Parent < 0 || decls[d.Parent].Name != foo.Name {
+			t.Errorf("%s must be parented to foo, got %+v", name, d)
 		}
 	}
-	findDecl(t, decls, "foo") // fails the test if not found
+	for _, d := range decls {
+		if d.Name == "block_var" {
+			t.Errorf("a nested block's local is not the subprogram's: %+v", d)
+		}
+	}
 }
 
 func TestScanDeclarationsMismatchedEndKeywordEndsTheContainerEarly(t *testing.T) {
