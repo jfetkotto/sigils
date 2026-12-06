@@ -267,3 +267,9 @@ func TestIncludeCacheFallsBackWhenTheFileIsGone(t *testing.T) {
 		t.Fatal("resolved an include that no longer exists")
 	}
 }
+
+func TestServerSharesOneIncludeCache(t *testing.T) {
+	if newTestServer().includes == nil {
+		t.Fatal("a new server has no include cache")
+	}
+}

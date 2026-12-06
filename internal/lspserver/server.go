@@ -101,6 +101,7 @@ func NewServer(log commonlog.Logger) *Server {
 		docs:      document.NewStore(),
 		index:     index,
 		sem:       semantic.New(func() semantic.Snapshot { snap := index.Snapshot(); return semantic.Snapshot(snap) }),
+		includes:  newIncludeCache(),
 		published: make(map[string][]shownDiagnostic),
 		semDiags:  make(map[string][]shownDiagnostic),
 
