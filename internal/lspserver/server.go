@@ -28,6 +28,8 @@ type Server struct {
 	log   commonlog.Logger
 	docs  *document.Store
 	index *sv.Index
+	// includes remembers where includes were found and their text, between scans.
+	includes *includeCache
 	// sem answers what names and expressions mean (types, widths, constant
 	// values) from svparse's semantic model; hover shows that beside the
 	// declaration the index finds.
@@ -101,6 +103,7 @@ func NewServer(log commonlog.Logger) *Server {
 		docs:      document.NewStore(),
 		index:     index,
 		sem:       sem,
+		includes:  newIncludeCache(),
 		published: make(map[string][]shownDiagnostic),
 		semDiags:  make(map[string][]shownDiagnostic),
 
