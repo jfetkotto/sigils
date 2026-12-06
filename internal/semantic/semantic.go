@@ -44,6 +44,8 @@ type Source func() Snapshot
 // Service builds the semantic model on demand and caches it per generation.
 type Service struct {
 	source Source
+	// generation, if set, reads the generation Source's snapshot would have.
+	generation func() uint64
 
 	mu         sync.Mutex
 	gen        uint64
@@ -72,6 +74,11 @@ type Service struct {
 
 // New returns a Service reading its trees from source.
 func New(source Source) *Service { return &Service{source: source} }
+
+// SetGeneration gives the service a cheap way to read the generation of the
+// workspace, so a request that finds the model current does not have to take a
+// whole Snapshot to find that out.
+func (s *Service) SetGeneration(gen func() uint64) { s.generation = gen }
 
 // Info is what the semantic model knows about a position. Either part may be
 // absent: a keyword has neither, a declaration's name has only Symbol, and an
@@ -188,6 +195,9 @@ func (s *Service) assignmentContext(at found) map[ast.Expr]sema.BoundExpr {
 // fileLocked returns uri's tree, rebuilding the model if the workspace
 // changed since it was last built.
 func (s *Service) fileLocked(uri string) *ast.File {
+	if s.built && s.generation != nil && s.generation() == s.gen {
+		return s.files[uri]
+	}
 	snap := s.source()
 	files, gen := snap.Files, snap.Generation
 	if !s.built || gen != s.gen {
