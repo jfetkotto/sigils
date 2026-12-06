@@ -329,6 +329,10 @@ type Snapshot struct {
 	Files      []*ast.File
 	Directives []preprocessor.Comment
 	Generation uint64
+	// Included holds the paths of files another file includes. Their text is
+	// already in the including file's tree (LRM 22.4), so it is analysed there,
+	// in the scope it is written in.
+	Included map[string]bool
 }
 
 // Snapshot returns the trees (in URI order) and directive comments of every
@@ -346,7 +350,40 @@ func (ix *Index) Snapshot() Snapshot {
 		snap.Files[i] = ix.asts[uri]
 		snap.Directives = append(snap.Directives, ix.directives[uri]...)
 	}
+	snap.Included = ix.includedLocked()
 	return snap
+}
+
+// includedLocked returns the scanned files that some scanned file includes.
+// A file counts only if one of its includers is not itself included, so a
+// cycle of includes is still analysed.
+func (ix *Index) includedLocked() map[string]bool {
+	has := map[string]bool{}
+	for uri, by := range ix.dependedOnBy {
+		if _, ok := ix.asts[uri]; !ok {
+			continue
+		}
+		for o := range by {
+			if o != uri {
+				if _, ok := ix.asts[o]; ok {
+					has[uri] = true
+					break
+				}
+			}
+		}
+	}
+	out := map[string]bool{}
+	for uri := range has {
+		for o := range ix.dependedOnBy[uri] {
+			if o != uri && !has[o] {
+				if _, ok := ix.asts[o]; ok {
+					out[uri] = true
+					break
+				}
+			}
+		}
+	}
+	return out
 }
 
 // ASTGeneration is the generation ASTs would return, without building the

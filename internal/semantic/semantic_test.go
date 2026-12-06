@@ -271,3 +271,42 @@ endmodule
 		t.Fatalf("got %+v", byFile)
 	}
 }
+
+type mapResolver map[string]string
+
+func (m mapResolver) Resolve(inc, _ string) (string, string, error) {
+	return m[inc], "file:///" + inc, nil
+}
+
+// TestIncludedFileIsCheckedInItsIncluder checks a header's names against the
+// package that includes it (LRM 22.4), not as a file of its own.
+func TestIncludedFileIsCheckedInItsIncluder(t *testing.T) {
+	const hdr = "typedef struct packed { logic [$bits(tag_e)-1:0] t; } hdr_s;\n"
+	parse := func(uri, text string, r preprocessor.IncludeResolver) *ast.File {
+		toks, _ := preprocessor.Preprocess(uri, text, r)
+		f, _ := parser.Parse(uri, toks)
+		return f
+	}
+	pkg := parse("file:///pkg.sv", "package p;\ntypedef enum logic [1:0] {A, B} tag_e;\n`include \"hdr.svh\"\nendpackage\nmodule top; endmodule\n",
+		mapResolver{"hdr.svh": hdr})
+	standalone := parse("file:///hdr.svh", hdr, nil)
+	run := func(included map[string]bool) map[string][]string {
+		s := New(func() Snapshot {
+			return Snapshot{Files: []*ast.File{standalone, pkg}, Generation: 1, Included: included}
+		})
+		byFile, _ := s.Diagnostics()
+		out := map[string][]string{}
+		for uri, ds := range byFile {
+			for _, d := range ds {
+				out[uri] = append(out[uri], d.Message)
+			}
+		}
+		return out
+	}
+	if got := run(nil)["file:///hdr.svh"]; len(got) == 0 {
+		t.Fatalf("standalone header should report tag_e as undeclared, got none")
+	}
+	if got := run(map[string]bool{"file:///hdr.svh": true}); len(got) != 0 {
+		t.Fatalf("header checked in its package should be clean, got %v", got)
+	}
+}

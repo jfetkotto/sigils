@@ -31,6 +31,10 @@ type Snapshot struct {
 	Files      []*ast.File
 	Directives []preprocessor.Comment
 	Generation uint64
+	// Included holds the paths of files another file includes. They are left
+	// out of the model: their text is part of the including file's tree, where
+	// it is checked against the names in scope there (LRM 22.4).
+	Included map[string]bool
 }
 
 // Source supplies the current Snapshot (see sv.Index.Snapshot).
@@ -178,6 +182,9 @@ func (s *Service) fileLocked(uri string) *ast.File {
 		comp := sema.NewCompilation(sema.Options{})
 		byURI := make(map[string]*ast.File, len(files))
 		for _, f := range files {
+			if snap.Included[f.Path] {
+				continue
+			}
 			comp.AddFile(f)
 			byURI[f.Path] = f
 		}
