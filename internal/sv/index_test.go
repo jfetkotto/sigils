@@ -2,6 +2,7 @@ package sv
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2619,5 +2620,23 @@ logic add_var;
 	}
 	if v := got["add_var"]; v.ReturnType != "" || v.Args != nil {
 		t.Fatalf("add_var = %+v, want no signature for a variable", v)
+	}
+}
+
+func TestSnapshotIncluded(t *testing.T) {
+	ix := NewIndex()
+	for _, u := range []string{"a.sv", "b.svh", "c.svh", "x.svh", "y.svh", "lone.sv"} {
+		ix.SetFile("file:///"+u, "module "+strings.TrimSuffix(strings.TrimSuffix(u, ".sv"), ".svh")+"; endmodule")
+	}
+	// a.sv includes b.svh, which includes c.svh (the set is transitive); x and
+	// y include each other with no root.
+	ix.recordDependencies("file:///a.sv", []string{"file:///b.svh", "file:///c.svh"})
+	ix.recordDependencies("file:///b.svh", []string{"file:///c.svh"})
+	ix.recordDependencies("file:///x.svh", []string{"file:///y.svh"})
+	ix.recordDependencies("file:///y.svh", []string{"file:///x.svh"})
+	got := ix.Snapshot().Included
+	want := map[string][]string{"file:///b.svh": {"file:///a.sv"}, "file:///c.svh": {"file:///a.sv"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Included = %v, want %v", got, want)
 	}
 }
