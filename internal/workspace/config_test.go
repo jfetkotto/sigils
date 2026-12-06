@@ -61,3 +61,18 @@ func TestSemanticDiagnosticsDefaultOnAndCanBeDisabled(t *testing.T) {
 		t.Fatal("semanticDiagnostics:false should turn them off")
 	}
 }
+
+func TestLoadConfigReferenceFilelists(t *testing.T) {
+	root := t.TempDir()
+	contents := "filelists: [asic/top.f]\nreferenceFilelists:\n  - fpga/top.f\n  - other/top.f\n"
+	if err := os.WriteFile(filepath.Join(root, ConfigFileName), []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(root)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(cfg.ReferenceFilelists) != 2 || cfg.ReferenceFilelists[0] != "fpga/top.f" {
+		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}

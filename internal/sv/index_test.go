@@ -2860,3 +2860,83 @@ func TestScopedOccurrencesPackageMemberLRMCases(t *testing.T) {
 		t.Errorf("an unresolved bare use must stay, got %v", i)
 	}
 }
+
+// A reference file is scanned under its own macros, so its conditional code
+// follows its own build, and the design's files keep theirs (LRM 22.6).
+func TestReferenceFileUsesItsOwnMacros(t *testing.T) {
+	ix := NewIndex()
+	ix.SetInitialMacros(map[string]string{"ASIC": ""})
+	ix.SetFileScope("file:///fpga.sv", FileScope{Macros: map[string]string{"PROTOTYPE": ""}, Reference: true})
+	src := "`ifdef PROTOTYPE\ninterface only_fpga; endinterface\n`endif\n`ifdef ASIC\nmodule only_asic; endmodule\n`endif\n"
+	ix.SetFile("file:///fpga.sv", src)
+	ix.SetFile("file:///design.sv", src)
+
+	if got := ix.FileDeclarations("file:///fpga.sv"); len(got) != 1 || got[0].Name != "only_fpga" {
+		t.Errorf("the reference file sees PROTOTYPE and not ASIC, got %+v", got)
+	}
+	if got := ix.FileDeclarations("file:///design.sv"); len(got) != 1 || got[0].Name != "only_asic" {
+		t.Errorf("the design file keeps its own macros, got %+v", got)
+	}
+	// A rescan keeps the scope.
+	ix.SetFile("file:///fpga.sv", src)
+	if got := ix.FileDeclarations("file:///fpga.sv"); len(got) != 1 || got[0].Name != "only_fpga" {
+		t.Errorf("a rescan must keep the file's macros, got %+v", got)
+	}
+}
+
+// The semantic model and everything built on a Snapshot never see a reference
+// file, and changing one does not look like a change to the design.
+func TestSnapshotOmitsReferenceFiles(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFileScope("file:///ref.sv", FileScope{Reference: true})
+	ix.SetFile("file:///design.sv", "module m; endmodule\n")
+	gen := ix.ASTGeneration()
+	ix.SetFile("file:///ref.sv", "module r; endmodule\n")
+
+	snap := ix.Snapshot()
+	if len(snap.Files) != 1 || snap.Files[0].Path != "file:///design.sv" {
+		t.Errorf("got %d files, want only the design's", len(snap.Files))
+	}
+	if ix.ASTGeneration() != gen {
+		t.Errorf("a reference file changed the AST generation")
+	}
+	if !ix.IsReference("file:///ref.sv") || ix.IsReference("file:///design.sv") {
+		t.Errorf("IsReference is wrong")
+	}
+}
+
+// A name declared only in a reference file resolves, and the design's own
+// declaration wins where both exist (the "in_Fpga" shape).
+func TestReferenceFileFillsGapsOnly(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFileScope("file:///fpga/in_Fpga.sv", FileScope{Reference: true})
+	ix.SetFileScope("file:///fpga/shared.sv", FileScope{Reference: true})
+	ix.SetFile("file:///fpga/in_Fpga.sv", "interface in_Fpga;\nendinterface\n")
+	ix.SetFile("file:///fpga/shared.sv", "module shared;\nendmodule\n")
+	ix.SetFile("file:///asic/shared.sv", "module shared;\nendmodule\n")
+	ix.SetFile("file:///asic/top.sv", "module top(\n  in_Fpga uin_Fpga,\n  input logic a);\n  shared u();\nendmodule\n")
+
+	locs, ok := ix.FindDefinition("file:///asic/top.sv", 1, 4, "in_Fpga", "", false)
+	if !ok || len(locs) != 1 || locs[0].URI != "file:///fpga/in_Fpga.sv" {
+		t.Fatalf("in_Fpga must resolve to the reference file, got %+v (ok=%v)", locs, ok)
+	}
+	locs, ok = ix.FindDefinition("file:///asic/top.sv", 3, 3, "shared", "", false)
+	if !ok || len(locs) != 1 || locs[0].URI != "file:///asic/shared.sv" {
+		t.Fatalf("the design's shared must win, got %+v (ok=%v)", locs, ok)
+	}
+}
+
+// A header only a reference file includes is not "included" on the design's
+// account, so the design's own copy of the model is unaffected.
+func TestIncludedIgnoresReferenceIncluders(t *testing.T) {
+	ix := NewIndex()
+	factory := func() IncludeResolver {
+		return &stubResolver{files: map[string]string{"defs.svh": "typedef int t;\n"}}
+	}
+	ix.SetFileScope("file:///ref.sv", FileScope{Reference: true, IncludeFactory: factory})
+	ix.SetFile("file:///ref.sv", "`include \"defs.svh\"\nmodule r; endmodule\n")
+	ix.SetFile("file:///defs.svh", "typedef int t;\n")
+	if got := ix.Snapshot().Included["file:///defs.svh"]; len(got) != 0 {
+		t.Errorf("a reference includer does not hold the header's text for the design, got %v", got)
+	}
+}

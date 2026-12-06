@@ -290,6 +290,9 @@ type Index struct {
 	// initialMacros seeds every SetFile call's preprocessing -- see
 	// SetInitialMacros.
 	initialMacros map[string]string
+	// scopes holds the files that are scanned under macros and include
+	// directories of their own, and the reference files -- see FileScope.
+	scopes map[string]FileScope
 
 	// asts[uri] is the parse tree of uri's own last scan, kept so the
 	// semantic layer can analyse the workspace without parsing it a second
@@ -357,7 +360,9 @@ func (ix *Index) Snapshot() Snapshot {
 	defer ix.mu.RUnlock()
 	uris := make([]string, 0, len(ix.asts))
 	for uri := range ix.asts {
-		uris = append(uris, uri)
+		if !ix.scopes[uri].Reference {
+			uris = append(uris, uri)
+		}
 	}
 	slices.Sort(uris)
 	snap := Snapshot{Files: make([]*ast.File, len(uris)), Generation: ix.astGen}
@@ -374,9 +379,15 @@ func (ix *Index) Snapshot() Snapshot {
 // text). A file with no such includer, as in a cycle of includes with no root,
 // is not in the map and is analysed as a file of its own.
 func (ix *Index) includedLocked() map[string][]string {
+	// A reference file is not part of the design, so what it includes is not
+	// "included" on its account.
+	scanned := func(uri string) bool {
+		_, ok := ix.asts[uri]
+		return ok && !ix.scopes[uri].Reference
+	}
 	included := func(uri string) bool {
 		for o := range ix.dependedOnBy[uri] {
-			if _, ok := ix.asts[o]; ok && o != uri {
+			if scanned(o) && o != uri {
 				return true
 			}
 		}
@@ -384,11 +395,11 @@ func (ix *Index) includedLocked() map[string][]string {
 	}
 	out := map[string][]string{}
 	for uri := range ix.dependedOnBy {
-		if _, ok := ix.asts[uri]; !ok {
+		if !scanned(uri) {
 			continue
 		}
 		for o := range ix.dependedOnBy[uri] {
-			if _, ok := ix.asts[o]; ok && o != uri && !included(o) {
+			if scanned(o) && o != uri && !included(o) {
 				out[uri] = append(out[uri], o)
 			}
 		}
@@ -475,6 +486,46 @@ func (ix *Index) SetInitialMacros(macros map[string]string) {
 	ix.initialMacros = macros
 }
 
+// FileScope is how one file is scanned when it is not part of the configured
+// design view: the object-like macros and include resolver of the build it
+// belongs to, and whether it is a reference file.
+//
+// A reference file is read so the names it declares resolve (goto-definition,
+// hover, completion), but it is left out of Snapshot, so the semantic model,
+// diagnostics, lint and elaboration never see it and its macros cannot change
+// how the files of the design are read. A declaration of the same name in the
+// design wins over a reference file's (see resolveRefsLocked).
+type FileScope struct {
+	Macros         map[string]string
+	IncludeFactory ResolverFactory
+	Reference      bool
+}
+
+// SetFileScope scans uri from now on under scope, until ClearFileScopes.
+func (ix *Index) SetFileScope(uri string, scope FileScope) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.scopes == nil {
+		ix.scopes = map[string]FileScope{}
+	}
+	ix.scopes[uri] = scope
+}
+
+// ClearFileScopes forgets every SetFileScope, before the workspace is
+// discovered again.
+func (ix *Index) ClearFileScopes() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.scopes = nil
+}
+
+// IsReference reports whether uri is a reference file (see FileScope).
+func (ix *Index) IsReference(uri string) bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.scopes[uri].Reference
+}
+
 // SetFile rescans text for declarations and occurrences, replacing uri's
 // prior entries in all three, and returns every URI touched (own key set
 // of both declsByURI and diagsByURI -- they can differ, e.g. an `include d
@@ -493,7 +544,11 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	ix.mu.RLock()
 	factory := ix.resolverFactory
 	macros := ix.initialMacros
+	scope, scoped := ix.scopes[uri]
 	ix.mu.RUnlock()
+	if scoped {
+		factory, macros = scope.IncludeFactory, scope.Macros
+	}
 
 	var resolver IncludeResolver
 	if factory != nil {
@@ -521,7 +576,9 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 		} else {
 			delete(ix.directives, uri)
 		}
-		ix.astGen++
+		if !ix.scopes[uri].Reference {
+			ix.astGen++
+		}
 	}
 	touched := make(map[string]bool, len(declsByURI)+len(diagsByURI))
 	for fileURI, decls := range declsByURI {
@@ -1192,6 +1249,21 @@ func (ix *Index) primaryRefLocked(refs []declRef) declRef {
 //     task/typedef match outside of 4/5 would usually be wrong without a
 //     real elaborator to confirm reachability.
 func (ix *Index) resolveRefsLocked(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]declRef, bool) {
+	refs, ok := ix.resolveAnyRefsLocked(uri, line, character, word, qualifier, hasQualifier)
+	if !ok || len(ix.scopes) == 0 {
+		return refs, ok
+	}
+	// A reference file only fills gaps: where the design declares the name
+	// too, its declaration is the answer.
+	if design := slices.DeleteFunc(slices.Clone(refs), func(r declRef) bool { return ix.scopes[r.uri].Reference }); len(design) > 0 {
+		return design, true
+	}
+	return refs, true
+}
+
+// resolveAnyRefsLocked is resolveRefsLocked before reference files are
+// ranked behind the design's own declarations.
+func (ix *Index) resolveAnyRefsLocked(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]declRef, bool) {
 	if hasQualifier {
 		return ix.lookupQualifiedRefsLocked(qualifier, word)
 	}
