@@ -26,6 +26,7 @@ import (
 type file struct {
 	Filelists           []string `yaml:"filelists"`
 	ReferenceFilelists  []string `yaml:"referenceFilelists"`
+	CarryMacros         bool     `yaml:"carryMacros"`
 	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
 	CheckAssignments    bool     `yaml:"checkAssignments"`
 	SemanticTokens      bool     `yaml:"semanticTokens"`
@@ -123,6 +124,7 @@ func Render(filelists []string) ([]byte, error) {
 	}
 	f := file{
 		Filelists:           append([]string{}, filelists...),
+		CarryMacros:         true,
 		SemanticDiagnostics: true,
 		CheckAssignments:    false,
 		SemanticTokens:      true,

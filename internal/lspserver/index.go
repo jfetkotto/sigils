@@ -68,7 +68,11 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		}
 	}
 
-	// Reading and scanning are per-file independent, so fan out across
+	// The design's files share macros, which has to be worked out in order
+	// before they are scanned.
+	s.shareMacros(discoverer, all)
+
+	// Reading and scanning are then per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
 	// noticeably slow. On cancellation the returned file list can exceed
 	// what was actually indexed, which is fine because cancellation only

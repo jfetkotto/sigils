@@ -151,6 +151,9 @@ func (s *Server) Shutdown(_ *glsp.Context) error {
 	if s.semTimer != nil {
 		s.semTimer.Stop()
 	}
+	if s.macroTimer != nil {
+		s.macroTimer.Stop()
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()

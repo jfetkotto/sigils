@@ -26,6 +26,10 @@ type SourceFile struct {
 	Reference   bool
 	Defines     map[string]string
 	IncludeDirs []string
+
+	// Library marks a "-v" file: it is part of the design view, but is read
+	// on its own, sharing no macros with the other files.
+	Library bool
 }
 
 // Discoverer resolves the set of source files that make up a project view.
