@@ -37,6 +37,12 @@ type Config struct {
 	// in the index may prefer the syntax errors alone.
 	SemanticDiagnostics *bool `yaml:"semanticDiagnostics,omitempty"`
 
+	// CheckAssignments adds type checks of continuous and procedural
+	// assignments to the semantic diagnostics, made for every instance of the
+	// design. Off unless true: on a large design it adds about a quarter to
+	// the time and memory of elaboration.
+	CheckAssignments *bool `yaml:"checkAssignments,omitempty"`
+
 	// SemanticNavigation makes go-to-definition and find-references answer
 	// from svparse's semantic model (scopes, imports, instance ports and
 	// parameters) instead of by lexical lookup, falling back to the lexical
@@ -69,6 +75,11 @@ type LintSettings struct {
 // semantic model first.
 func (c Config) SemanticNavigationEnabled() bool {
 	return c.SemanticNavigation != nil && *c.SemanticNavigation
+}
+
+// CheckAssignmentsEnabled reports whether assignments are type-checked.
+func (c Config) CheckAssignmentsEnabled() bool {
+	return c.CheckAssignments != nil && *c.CheckAssignments
 }
 
 // SemanticTokensEnabled reports whether semantic highlighting is on.

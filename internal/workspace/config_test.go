@@ -76,3 +76,20 @@ func TestLoadConfigReferenceFilelists(t *testing.T) {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
+
+func TestCheckAssignmentsIsOptIn(t *testing.T) {
+	if (Config{}).CheckAssignmentsEnabled() {
+		t.Fatal("checkAssignments should be off by default")
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte("checkAssignments: true\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.CheckAssignmentsEnabled() {
+		t.Fatal("checkAssignments:true should turn the checks on")
+	}
+}
