@@ -388,3 +388,19 @@ func TestCurrentModelTakesNoSnapshot(t *testing.T) {
 		t.Fatalf("took %d snapshots after the workspace changed, want 2", snaps)
 	}
 }
+
+func TestAssignmentChecksOnlyWhenEnabled(t *testing.T) {
+	const uri = "file:///a.sv"
+	s := serviceFor(t, uri, "module m; int a [4]; int b [3]; assign a = b; endmodule\n")
+	if lintCodes(s, uri)["incompatible-types"] {
+		t.Fatal("assignment checked although the option is off")
+	}
+	s.SetCheckAssignments(true)
+	if !lintCodes(s, uri)["incompatible-types"] {
+		t.Fatal("expected incompatible-types with the option on")
+	}
+	s.SetCheckAssignments(false)
+	if lintCodes(s, uri)["incompatible-types"] {
+		t.Fatal("finding kept after the option was turned off")
+	}
+}

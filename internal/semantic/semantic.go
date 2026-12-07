@@ -59,6 +59,9 @@ type Service struct {
 	// lint, if set, makes Diagnostics include the lint findings.
 	lint *lint.Config
 
+	// checkAssignments makes elaboration type-check assignments.
+	checkAssignments bool
+
 	nav    *navIndex // see navigate.go
 	navGen uint64
 
@@ -475,7 +478,7 @@ func (s *Service) computeLocked(files map[string]bool) map[string][]diag.Diagnos
 	ctx, cancel := context.WithTimeout(context.Background(), elaborationBudget)
 	defer cancel()
 	if s.design == nil || s.designGen != s.gen {
-		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{})
+		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: s.checkAssignments})
 		s.design, s.designDiags, s.designGen = design, ds, s.gen
 	}
 	want(s.designDiags)
@@ -499,5 +502,15 @@ func (s *Service) SetLint(cfg *lint.Config) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.lint = cfg
+	s.diagsOK = false
+}
+
+// SetCheckAssignments turns the type checks of assignments in Diagnostics on or
+// off. Findings already computed are discarded.
+func (s *Service) SetCheckAssignments(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.checkAssignments = on
+	s.design = nil
 	s.diagsOK = false
 }

@@ -27,6 +27,7 @@ type file struct {
 	Filelists           []string `yaml:"filelists"`
 	ReferenceFilelists  []string `yaml:"referenceFilelists"`
 	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
+	CheckAssignments    bool     `yaml:"checkAssignments"`
 	SemanticTokens      bool     `yaml:"semanticTokens"`
 	SemanticNavigation  bool     `yaml:"semanticNavigation"`
 	Lint                lintPart `yaml:"lint"`
@@ -123,6 +124,7 @@ func Render(filelists []string) ([]byte, error) {
 	f := file{
 		Filelists:           append([]string{}, filelists...),
 		SemanticDiagnostics: true,
+		CheckAssignments:    false,
 		SemanticTokens:      true,
 		SemanticNavigation:  false,
 		Lint:                lintPart{Enabled: true, Rules: rules, Ignore: []string{}},
