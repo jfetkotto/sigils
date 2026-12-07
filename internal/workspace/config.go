@@ -43,6 +43,13 @@ type Config struct {
 	// the time of elaboration, which is capped (see elaborationBudget).
 	CheckAssignments *bool `yaml:"checkAssignments,omitempty"`
 
+	// CarryMacros makes a `define in one file of Filelists hold in the files
+	// after it, as a compiler given the whole list would. It is on unless this
+	// is false, which reads each file on its own with only the "+define+"
+	// macros. Library ("-v") and reference files are read on their own either
+	// way.
+	CarryMacros *bool `yaml:"carryMacros,omitempty"`
+
 	// SemanticNavigation makes go-to-definition and find-references answer
 	// from svparse's semantic model (scopes, imports, instance ports and
 	// parameters) instead of by lexical lookup, falling back to the lexical
@@ -80,6 +87,11 @@ func (c Config) SemanticNavigationEnabled() bool {
 // CheckAssignmentsEnabled reports whether assignments are type-checked.
 func (c Config) CheckAssignmentsEnabled() bool {
 	return c.CheckAssignments != nil && *c.CheckAssignments
+}
+
+// CarryMacrosEnabled reports whether files share macros.
+func (c Config) CarryMacrosEnabled() bool {
+	return c.CarryMacros == nil || *c.CarryMacros
 }
 
 // SemanticTokensEnabled reports whether semantic highlighting is on.

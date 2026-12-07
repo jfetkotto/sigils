@@ -214,7 +214,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 		line = os.ExpandEnv(line)
 
 		entry := line
-		treatAsFilelist := false
+		treatAsFilelist, library := false, false
 		if arg, ok := flagArg(line, "-f"); ok {
 			entry, treatAsFilelist = arg, true
 		} else if arg, ok := flagArg(line, "-F"); ok {
@@ -224,7 +224,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 			// resolve filelist-relative here, like every other entry.
 			entry, treatAsFilelist = arg, true
 		} else if arg, ok := flagArg(line, "-v"); ok {
-			entry = arg // a library file is still Verilog source: index it
+			entry, library = arg, true // a library file is still Verilog source: index it
 		} else if arg, ok := plusArg(line, "+incdir+"); ok {
 			d.recordIncludeDirs(arg, dir, st)
 			continue
@@ -256,7 +256,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 			continue
 		}
 		st.seenSources[entryResolved] = true
-		st.files = append(st.files, SourceFile{LogicalPath: entry, ResolvedPath: entryResolved})
+		st.files = append(st.files, SourceFile{LogicalPath: entry, ResolvedPath: entryResolved, Library: library})
 	}
 	if err := scanner.Err(); err != nil {
 		d.warnf("error reading filelist %s: %s", path, err)

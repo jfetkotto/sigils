@@ -72,6 +72,8 @@ filelists:
   - path/to/top/filelist.f
 ```
 
+The source files of `filelists` are read as a compiler given the whole list would read them: a `` `define `` in one file holds in the files after it, until an `` `undef ``. When an edit changes a definition, the later files that use it are reread about half a second after you stop typing. A header guarded against repeated inclusion therefore expands once per list, not once per file. Library (`-v`) files are read on their own, with only the `+define+` macros. This adds an ordered pass before indexing; `carryMacros: false` turns it off and reads every file on its own.
+
 A workspace that builds the same sources two ways (an ASIC netlist and an FPGA prototype, say) can name the second build's filelists too, so the names only it declares still resolve:
 
 ```yaml

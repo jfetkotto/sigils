@@ -248,7 +248,7 @@ func (s *Server) cascadeReindexDependents(ctx context.Context, changed []string)
 // A no-op if uri isn't a resolvable file:// URI.
 func (s *Server) reindexURI(uri string) {
 	if s.scanOpenBuffer(uri) {
-		s.log.Infof("reindexed open buffer %s after a dependency's on-disk change", uri)
+		s.log.Infof("reindexed open buffer %s after a change it depends on", uri)
 		return
 	}
 	path, err := uriToPath(uri)
@@ -261,5 +261,5 @@ func (s *Server) reindexURI(uri string) {
 		return
 	}
 	s.publishDiagnostics(s.index.SetFile(uri, string(data)))
-	s.log.Infof("reindexed %s after a dependency's on-disk change", path)
+	s.log.Infof("reindexed %s after a change it depends on", path)
 }

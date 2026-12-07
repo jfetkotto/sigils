@@ -189,6 +189,11 @@ type ownedLink struct {
 // every "clk" in the workspace -- per edit, per hot name.
 type Index struct {
 	mu sync.RWMutex
+	// unit is the compilation unit whose files share macros, or nil; onStale
+	// and propagating belong with it (see unit.go).
+	unit        *unit
+	onStale     func()
+	propagating sync.Mutex
 	// files[uri] holds uri's declarations, along with the per-file lookups
 	// resolution uses (see fileDecls).
 	files  map[string]*fileDecls
@@ -551,10 +556,26 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	}
 
 	var resolver IncludeResolver
-	if factory != nil {
-		resolver = factory()
+	opts := preprocessor.Options{InitialMacros: macros}
+	var res ScanResult
+	for {
+		ix.mu.RLock()
+		start, inUnit := ix.unitStartLocked(uri)
+		ix.mu.RUnlock()
+		if inUnit && !scoped {
+			opts.Macros, opts.RecordReferences = start, true
+		}
+		if factory != nil {
+			resolver = factory()
+		}
+		res = scan(uri, text, resolver, opts)
+		ix.mu.RLock()
+		now, _ := ix.unitStartLocked(uri)
+		ix.mu.RUnlock()
+		if !inUnit || now == start {
+			break // else a propagation moved the start while this scan ran
+		}
 	}
-	res := Scan(uri, text, resolver, macros)
 	declsByURI, occs, diagsByURI := res.Decls, res.Occurrences, res.Diagnostics
 	importsByURI, connsByURI, memberLinks := res.imports, res.connections, res.links
 
@@ -565,8 +586,23 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 		perName[o.Name] = append(perName[o.Name], o.stored())
 	}
 
+	var includes []string
+	if resolver != nil {
+		includes = resolver.Resolved()
+	}
+	stale := false
+	var onStale func()
+	defer func() { // after the lock is released
+		if stale && onStale != nil {
+			onStale()
+		}
+	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	onStale = ix.onStale
+	if !scoped {
+		stale = ix.leaveLocked(uri, res.macros, res.did, includes)
+	}
 
 	if res.File != nil {
 		ix.asts[uri] = res.File
@@ -804,8 +840,16 @@ func (ix *Index) IncludesOf(uri string) []string {
 // SetFile's return value, those need republishing so their diagnostics
 // clear.
 func (ix *Index) RemoveFile(uri string) []string {
+	stale := false
+	var onStale func()
+	defer func() {
+		if stale && onStale != nil {
+			onStale()
+		}
+	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	stale, onStale = ix.forgetMacrosLocked(uri), ix.onStale
 	cleared := ix.removeLocked(uri)
 	ix.syncNamesLocked()
 	return append(cleared, uri)

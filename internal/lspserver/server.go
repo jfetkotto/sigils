@@ -87,6 +87,12 @@ type Server struct {
 
 	// watchDebounce is set once by NewServer -- see defaultWatchDebounce.
 	watchDebounce time.Duration
+	// macroTimer brings files up to date macroDebounce after a `define
+	// changes (see scheduleMacros); macroDone, if set, is called when it has.
+	macroTimer    *time.Timer
+	macroDebounce time.Duration
+	macroDone     func()
+
 	// watchArmed, if set, is called each time watchFiles has registered all
 	// of its directories, so a test can wait for that instead of sleeping.
 	watchArmed func()
@@ -98,7 +104,7 @@ func NewServer(log commonlog.Logger) *Server {
 	index := sv.NewIndex()
 	sem := semantic.New(func() semantic.Snapshot { snap := index.Snapshot(); return semantic.Snapshot(snap) })
 	sem.SetGeneration(index.ASTGeneration)
-	return &Server{
+	s := &Server{
 		log:       log,
 		docs:      document.NewStore(),
 		index:     index,
@@ -114,7 +120,10 @@ func NewServer(log commonlog.Logger) *Server {
 		tokens:           make(map[string]cachedTokens),
 
 		watchDebounce: defaultWatchDebounce,
+		macroDebounce: defaultMacroDebounce,
 	}
+	index.OnStaleMacros(s.scheduleMacros)
+	return s
 }
 
 // ShutdownReceived reports whether a shutdown request has been handled,

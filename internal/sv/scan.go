@@ -279,18 +279,29 @@ type connectionSite struct {
 // an `ifdef the same way an in-source `define would. Pass nil where none
 // apply.
 func Scan(uri, text string, resolver IncludeResolver, initialMacros map[string]string) ScanResult {
+	return scan(uri, text, resolver, preprocessor.Options{InitialMacros: initialMacros})
+}
+
+// scan is Scan with the preprocessor's options, for a file that starts from
+// the definitions of the files before it.
+func scan(uri, text string, resolver IncludeResolver, opts preprocessor.Options) ScanResult {
 	lexToks, _ := lexer.Lex(text) // lex errors don't block occurrence collection -- best-effort on malformed/mid-edit text
 	res := ScanResult{Occurrences: occurrencesFromSVParseTokens(lexToks)}
 
-	pre := preprocessor.PreprocessDetailed(uri, text, resolver, preprocessor.Options{InitialMacros: initialMacros, KeepComments: true})
+	opts.KeepComments = true
+	pre := preprocessor.PreprocessDetailed(uri, text, resolver, opts)
 	ppToks, ppErrs := pre.Tokens, pre.Errors
 	f, parseErrs := parser.Parse(uri, ppToks)
 	res.Directives = directiveComments(pre.Comments)
+	res.macros, res.did = pre.Macros, effect{pre.References, pre.Written, pre.Cleared}
 
 	res.Diagnostics = diagnosticsByFile(uri, ppErrs, parseErrs)
 	res.Decls, res.imports, res.connections, res.links = declarationsFromAST(f)
 	res.File = f
 	res.Structure = structureFromAST(f)
+	if opts.Macros != nil {
+		relocateInherited(&res, uri, ppToks)
+	}
 	return res
 }
 
@@ -298,6 +309,11 @@ func Scan(uri, text string, resolver IncludeResolver, initialMacros map[string]s
 // the URI each entry belongs to, which for anything reached through an
 // `include is the included file rather than the one scanned.
 type ScanResult struct {
+	// macros are the definitions in force at the end of the file, and did what
+	// its preprocessing depended on and changed, when that was asked for.
+	macros *preprocessor.Macros
+	did    effect
+
 	// Decls holds each file's declarations, with Parent indices scoped to
 	// that file's own slice -- see declarationsFromAST.
 	Decls map[string][]Declaration
