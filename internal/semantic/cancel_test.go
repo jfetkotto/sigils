@@ -30,13 +30,14 @@ func TestEditedCancelsAStalePass(t *testing.T) {
 	}
 	s.Edited() // nothing running
 	s.SetCheckAssignments(true)
+	s = s.checker
 	s.fileLocked("")
 	ctx, done := s.running(s.gen)
 	if ctx.Err() != nil {
 		t.Error("a pass over the current workspace was cancelled")
 	}
 	gen.Add(1)
-	s.Edited()
+	s.cancelStale()
 	if ctx.Err() == nil {
 		t.Error("a stale pass was not cancelled")
 	}

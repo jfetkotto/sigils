@@ -43,6 +43,16 @@ type Source func() Snapshot
 
 // Service builds the semantic model on demand and caches it per generation.
 type Service struct {
+	// One model for each state of the workspace serves everything at once, as
+	// svparse's model may be read by several goroutines. view hands out that
+	// state, a Service that never changes and that requests use without a lock;
+	// checker does the diagnostics over it, one pass at a time.
+	checker *Service
+	front   *Service // of a checker: whose views it checks
+	current *Service // the view for gen; guarded by mu
+	frozen  bool     // this is a view
+	navMu   sync.Mutex
+
 	source Source
 	// generation, if set, reads the generation Source's snapshot would have.
 	generation func() uint64
@@ -86,12 +96,28 @@ type Service struct {
 }
 
 // New returns a Service reading its trees from source.
-func New(source Source) *Service { return &Service{source: source} }
+func New(source Source) *Service {
+	s := &Service{source: source, checker: &Service{}}
+	s.checker.front = s
+	return s
+}
+
+// view is the workspace as it is now, built if it has changed.
+func (s *Service) view() *Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.fileLocked("")
+	if s.current == nil || s.current.gen != s.gen {
+		s.current = &Service{frozen: true, built: true, gen: s.gen, comp: s.comp, model: s.model,
+			files: s.files, directives: s.directives, included: s.included}
+	}
+	return s.current
+}
 
 // SetGeneration gives the service a cheap way to read the generation of the
 // workspace, so a request that finds the model current does not have to take a
 // whole Snapshot to find that out.
-func (s *Service) SetGeneration(gen func() uint64) { s.generation = gen }
+func (s *Service) SetGeneration(gen func() uint64) { s.generation, s.checker.generation = gen, gen }
 
 // Info is what the semantic model knows about a position. Either part may be
 // absent: a keyword has neither, a declaration's name has only Symbol, and an
@@ -131,9 +157,8 @@ func (s *Service) Describe(uri string, line, character int, word string) (info I
 			info, ok = Info{}, false
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	file := s.fileLocked(uri)
+	s = s.view()
+	file := s.files[uri]
 	var at found
 	if file != nil {
 		at = s.locate(file, uri, line, character, false)
@@ -185,11 +210,11 @@ func (s *Service) assignmentContext(at found) map[ast.Expr]sema.BoundExpr {
 	if at.assign == nil || len(at.path) == 0 || at.assign.RHS != at.path[0] {
 		return nil
 	}
-	lhs, _ := s.model.Bind(at.scope, at.assign.LHS)
+	lhs, _ := s.model.Query(at.scope, at.assign.LHS)
 	if lhs.Type() == nil {
 		return nil
 	}
-	rhs, _ := s.model.BindAssign(at.scope, lhs.Type(), at.assign.RHS)
+	rhs, _ := s.model.QueryAssign(at.scope, lhs.Type(), at.assign.RHS)
 	if rhs == nil {
 		return nil
 	}
@@ -208,6 +233,13 @@ func (s *Service) assignmentContext(at found) map[ast.Expr]sema.BoundExpr {
 // fileLocked returns uri's tree, rebuilding the model if the workspace
 // changed since it was last built.
 func (s *Service) fileLocked(uri string) *ast.File {
+	if s.front != nil { // a checker takes the front's model, and keeps its own results
+		if v := s.front.view(); !s.built || v.gen != s.gen {
+			s.comp, s.model, s.files, s.gen, s.built = v.comp, v.model, v.files, v.gen, true
+			s.directives, s.included, s.diagsOK = v.directives, v.included, false
+		}
+		return s.files[uri]
+	}
 	if s.built && s.generation != nil && s.generation() == s.gen {
 		return s.files[uri]
 	}
@@ -258,7 +290,7 @@ func (s *Service) symbol(scope *sema.Scope, name string) (*Entry, bool) {
 
 // expr describes an expression bound in scope.
 func (s *Service) expr(scope *sema.Scope, x ast.Expr, ctx map[ast.Expr]sema.BoundExpr) (*Entry, bool) {
-	be, _ := s.model.Bind(scope, x)
+	be, _ := s.model.Query(scope, x)
 	if be.Type() == nil || be.Type().String() == invalidType {
 		return nil, false
 	}
@@ -431,6 +463,10 @@ func (w *locator) Visit(n ast.Node) ast.Visitor {
 // compare it with the index's to tell whether the answer went stale while
 // it was being computed.
 func (s *Service) Diagnostics() (map[string][]diag.Diagnostic, uint64) {
+	return s.checker.diagnostics()
+}
+
+func (s *Service) diagnostics() (map[string][]diag.Diagnostic, uint64) {
 	defer func() { _ = recover() }() // diagnostics must never take the server down
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -463,7 +499,9 @@ func (s *Service) settingsLocked() settings {
 
 // Edited tells the service the workspace may have changed. A pass over what it
 // was before is cancelled: its answer would be thrown away.
-func (s *Service) Edited() {
+func (s *Service) Edited() { s.checker.cancelStale() }
+
+func (s *Service) cancelStale() {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
 	if s.cancelRun != nil && s.generation != nil && s.generation() != s.runningGen {
@@ -477,7 +515,7 @@ func (s *Service) running(gen uint64) (context.Context, func()) {
 	s.runMu.Lock()
 	s.cancelRun, s.runningGen = cancel, gen
 	s.runMu.Unlock()
-	s.Edited() // it may have changed before there was anything to cancel
+	s.cancelStale() // it may have changed before there was anything to cancel
 	return ctx, func() {
 		s.runMu.Lock()
 		s.cancelRun = nil
@@ -495,6 +533,10 @@ func (s *Service) running(gen uint64) (context.Context, func()) {
 // alter problems in other files too (a port renamed breaks its instances);
 // those are found by the next Diagnostics.
 func (s *Service) DiagnosticsFor(files map[string]bool) (byFile map[string][]diag.Diagnostic, gen uint64) {
+	return s.checker.diagnosticsFor(files)
+}
+
+func (s *Service) diagnosticsFor(files map[string]bool) (byFile map[string][]diag.Diagnostic, gen uint64) {
 	defer func() {
 		if recover() != nil {
 			byFile, gen = nil, 0
@@ -571,6 +613,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 // SetLint turns lint findings in Diagnostics on, with cfg, or off with nil.
 // Findings already computed are discarded.
 func (s *Service) SetLint(cfg *lint.Config) {
+	s = s.checker
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	s.lint = cfg
@@ -580,6 +623,7 @@ func (s *Service) SetLint(cfg *lint.Config) {
 // SetCheckAssignments turns the type checks of assignments in Diagnostics on or
 // off. Findings already computed are discarded.
 func (s *Service) SetCheckAssignments(on bool) {
+	s = s.checker
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
 	s.checkAssignments = on
