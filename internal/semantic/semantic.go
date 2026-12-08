@@ -56,11 +56,21 @@ type Service struct {
 	directives []preprocessor.Comment
 	included   map[string][]string // see Snapshot.Included
 
-	// lint, if set, makes Diagnostics include the lint findings.
-	lint *lint.Config
-
-	// checkAssignments makes elaboration type-check assignments.
+	// cfgMu guards the settings, apart from mu so that changing them never
+	// waits for a pass.
+	cfgMu sync.Mutex
+	// lint, if set, makes Diagnostics include the lint findings, and
+	// checkAssignments makes elaboration type-check assignments. cfgGen counts
+	// their changes.
+	lint             *lint.Config
 	checkAssignments bool
+	cfgGen           uint64
+	seenCfg          uint64 // the cfgGen the cached results are for; guarded by mu
+
+	// runMu guards the pass now running, so Edited can cancel it.
+	runMu      sync.Mutex
+	cancelRun  context.CancelFunc
+	runningGen uint64
 
 	nav    *navIndex // see navigate.go
 	navGen uint64
@@ -425,10 +435,55 @@ func (s *Service) Diagnostics() (map[string][]diag.Diagnostic, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fileLocked("") // rebuild if the workspace changed
+	cfg := s.settingsLocked()
 	if !s.diagsOK {
-		s.diags, s.diagsGen, s.diagsOK = s.computeLocked(nil), s.gen, true
+		diags, ok := s.computeLocked(cfg, nil)
+		if !ok {
+			return nil, 0
+		}
+		s.diags, s.diagsGen, s.diagsOK = diags, s.gen, true
 	}
 	return s.diags, s.diagsGen
+}
+
+type settings struct {
+	lint             *lint.Config
+	checkAssignments bool
+}
+
+// settingsLocked reads the settings, discarding what was computed under others.
+func (s *Service) settingsLocked() settings {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	if s.seenCfg != s.cfgGen {
+		s.seenCfg, s.design, s.diagsOK = s.cfgGen, nil, false
+	}
+	return settings{s.lint, s.checkAssignments}
+}
+
+// Edited tells the service the workspace may have changed. A pass over what it
+// was before is cancelled: its answer would be thrown away.
+func (s *Service) Edited() {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	if s.cancelRun != nil && s.generation != nil && s.generation() != s.runningGen {
+		s.cancelRun()
+	}
+}
+
+// running is a context for a pass over generation gen, cancelled by Edited.
+func (s *Service) running(gen uint64) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.runMu.Lock()
+	s.cancelRun, s.runningGen = cancel, gen
+	s.runMu.Unlock()
+	s.Edited() // it may have changed before there was anything to cancel
+	return ctx, func() {
+		s.runMu.Lock()
+		s.cancelRun = nil
+		s.runMu.Unlock()
+		cancel()
+	}
 }
 
 // DiagnosticsFor is Diagnostics limited to the files in files: the problems in
@@ -448,7 +503,10 @@ func (s *Service) DiagnosticsFor(files map[string]bool) (byFile map[string][]dia
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.fileLocked("")
-	byFile = s.computeLocked(files)
+	byFile, ok := s.computeLocked(s.settingsLocked(), files)
+	if !ok {
+		return nil, 0
+	}
 	for f := range files {
 		if _, ok := byFile[f]; !ok {
 			byFile[f] = nil
@@ -458,8 +516,10 @@ func (s *Service) DiagnosticsFor(files map[string]bool) (byFile map[string][]dia
 }
 
 // computeLocked runs the checks over files (all, if nil) and groups what they
-// find by file.
-func (s *Service) computeLocked(files map[string]bool) map[string][]diag.Diagnostic {
+// find by file. ok is false if an edit cancelled it.
+func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[string][]diag.Diagnostic, ok bool) {
+	run, done := s.running(s.gen)
+	defer done()
 	var set diag.Set
 	want := func(ds []diag.Diagnostic) {
 		for _, d := range ds {
@@ -471,19 +531,31 @@ func (s *Service) computeLocked(files map[string]bool) map[string][]diag.Diagnos
 	want(s.comp.Diagnostics())
 	want(s.model.Diagnostics())
 	set.AddAll(s.model.CheckStatementsIn(files))
+	if run.Err() != nil {
+		return nil, false
+	}
 	set.AddAll(s.model.CheckNamesIn(files))
 	// Elaboration finds what only the instance tree shows: modules that are not
 	// defined, port and parameter mismatches. It is bounded so a pathological
 	// design cannot stall the pass.
-	ctx, cancel := context.WithTimeout(context.Background(), elaborationBudget)
+	ctx, cancel := context.WithTimeout(run, elaborationBudget)
 	defer cancel()
+	if run.Err() != nil {
+		return nil, false
+	}
 	if s.design == nil || s.designGen != s.gen {
-		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: s.checkAssignments})
+		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments})
+		if run.Err() != nil {
+			return nil, false // part of a design must not be kept
+		}
 		s.design, s.designDiags, s.designGen = design, ds, s.gen
 	}
 	want(s.designDiags)
-	if s.lint != nil {
-		set.AddAll(lint.Run(ctx, lint.Input{Comp: s.comp, Design: s.design, Comments: s.directives, Files: files}, *s.lint))
+	if cfg.lint != nil {
+		set.AddAll(lint.Run(ctx, lint.Input{Comp: s.comp, Design: s.design, Comments: s.directives, Files: files}, *cfg.lint))
+	}
+	if run.Err() != nil {
+		return nil, false
 	}
 	byFile := map[string][]diag.Diagnostic{}
 	for _, d := range set.Sorted() {
@@ -493,24 +565,23 @@ func (s *Service) computeLocked(files map[string]bool) map[string][]diag.Diagnos
 		}
 		byFile[d.Range.File] = append(byFile[d.Range.File], d)
 	}
-	return byFile
+	return byFile, true
 }
 
 // SetLint turns lint findings in Diagnostics on, with cfg, or off with nil.
 // Findings already computed are discarded.
 func (s *Service) SetLint(cfg *lint.Config) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
 	s.lint = cfg
-	s.diagsOK = false
+	s.cfgGen++
 }
 
 // SetCheckAssignments turns the type checks of assignments in Diagnostics on or
 // off. Findings already computed are discarded.
 func (s *Service) SetCheckAssignments(on bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
 	s.checkAssignments = on
-	s.design = nil
-	s.diagsOK = false
+	s.cfgGen++
 }

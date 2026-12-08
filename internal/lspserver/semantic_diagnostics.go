@@ -49,6 +49,7 @@ const defaultSemanticFullDelay = 2 * time.Second
 // Initialize (no client to publish to) and when the workspace turned semantic
 // diagnostics off in .sigils.yaml.
 func (s *Server) scheduleSemantic() {
+	s.sem.Edited()
 	if s.getNotify() == nil {
 		return
 	}
