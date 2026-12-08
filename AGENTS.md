@@ -1,0 +1,94 @@
+# Agent instructions
+
+These rules apply to every coding agent and contributor working in this
+repository.
+
+## Git
+
+Never commit directly to `future`: cut a `feature/`, `bugfix/` or `chore/`
+branch from it. Keep commit messages short (a subject line plus at most 1-3
+sentences saying what changed), with no AI-attribution lines. Never use the
+em-dash character, in prose, comments or commit messages.
+
+## How requests and diagnostics run at once
+
+```
+client --> dispatcher --+--> hover, definition, ... (together)  --> view --+
+ (lspserver/serve.go)   |                                                  +--> one sema.Model
+                        +--> edits and everything else (alone)             |    per index generation
+timer --------------------> diagnostics pass (one at a time) --> checker --+
+```
+
+- **Dispatcher.** The methods in `concurrent` run on their own goroutines.
+  Every other message is handled alone, in order, after the requests sent
+  before it have ended. So a request is never answered from a later edit than
+  it was asked about, and several of its reads of the documents and index
+  agree with each other.
+- **View** (`Service.view`). One compilation and model for each state of the
+  index, built by whoever needs it first and never changed afterwards.
+  Requests use it with no lock held.
+- **Checker** (`Service.checker`). Runs diagnostics over the same view, and
+  owns the elaborated design and cached results. `Service.Edited` cancels a
+  pass whose view is out of date.
+- **svparse** makes this safe: its `sema.Model` may be read concurrently. Its
+  rules are in svparse's `AGENTS.md`, under "Concurrent Model".
+
+## What every change must keep
+
+Adding or changing a request:
+
+- Put a method in `concurrent` only if it just reads what client messages
+  change, and never uses `glsp.Context.Call`: the reply cannot be read while
+  an edit is waiting for that request, which deadlocks. Left out, it is safe.
+- Anything it fills lazily on the server or service needs its own lock (as
+  `tokMu` and the include cache have).
+- Edits wait for running requests, so a slow one delays typing. Anything that
+  can take a large part of a second needs a different design (a snapshot of
+  what it reads), not just a place in `concurrent`.
+- Add it to `TestRequestsAtOnceWithEdits`, or the race detector never sees it.
+
+Using the model:
+
+- A query starts with `s = s.view()` and holds no lock after that. Do not
+  take the checker's lock, or wait for a pass, from a request.
+- Never change a view's fields, the parse trees it holds, or anything svparse
+  returned from it. State built later for a view needs its own lock (`navMu`).
+- Ask with `Query` and `QueryAssign`, never `Bind` or `BindAssign`: those
+  record upward references and so change what diagnostics report.
+- Never share a `sema.Instance` or `sema.Env`, or add files to a compilation
+  that a view already holds.
+
+Diagnostics:
+
+- Only the checker runs them, so there is one pass at a time.
+- A cancelled or partial result (design, diagnostics) is never cached or
+  published. Check for cancellation after each long step.
+- Whatever changes the index must reach `scheduleSemantic`, which calls
+  `Edited`.
+- Settings have their own lock (`cfgMu`) so changing them never waits.
+
+Not covered by the dispatcher: the file watcher, the macro timer and
+workspace indexing change the index in the background, so a request can see
+such a change part way through. Index methods each lock for themselves.
+
+`serve.go` stands in for glsp's server loop. When upgrading glsp, compare it
+with glsp's `server/handle.go`. Upgrading svparse, read its release for new
+state in the model, and run the tests with `-race`.
+
+## Before merging
+
+Run what CI runs:
+
+```sh
+go build ./... && go vet ./... && go mod tidy -diff && go test ./... -race
+go test ./... -run '^$' -bench . -benchtime=1x
+go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 ./...
+test -z "$(gofmt -l .)"
+```
+
+After touching anything above, also repeat the concurrency tests:
+
+```sh
+go test -race ./internal/semantic ./internal/lspserver -run 'AtOnce|Wait|Cancels|Serve' -count=20
+```
