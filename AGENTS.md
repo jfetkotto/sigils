@@ -3,12 +3,45 @@
 These rules apply to every coding agent and contributor working in this
 repository.
 
-## Git
+## Branches
 
-Never commit directly to `future`: cut a `feature/`, `bugfix/` or `chore/`
-branch from it. Keep commit messages short (a subject line plus at most 1-3
-sentences saying what changed), with no AI-attribution lines. Never use the
-em-dash character, in prose, comments or commit messages.
+Never commit directly to `main` or `devel`. Every change goes
+**branch -> devel -> main**:
+
+1. Cut a branch from `devel`, named for the kind of change:
+   `feature/<slug>`, `bugfix/<slug>`, `perf/<slug>`, `ci/<slug>`,
+   `chore/<slug>`. One change per branch.
+2. When it is ready (see "Before merging"), merge it into `devel` with a
+   merge commit: `git merge --no-ff <branch>`.
+3. `main` holds released code only. At a release, `devel` is merged into
+   `main` and the merge is tagged `vX.Y.Z`; the tag triggers the release
+   workflow (goreleaser).
+
+## Git commits
+
+Never add a `Co-Authored-By: Claude ...` trailer (or any other
+AI-attribution line, such as "Generated with ...") to commit messages or
+pull request descriptions. End the commit message after its last content
+line.
+
+## Commit messages
+
+Keep commit messages short: a concise, accurate subject line plus at most
+1-3 sentences in the body stating what changed. Do not include root-cause
+narratives, symptom walkthroughs, or alternatives-considered discussion.
+
+## Writing style
+
+Never use the em-dash character in any output: prose, docs, commit messages,
+code comments, all of it. Use a comma, colon, parentheses, or split into two
+sentences instead.
+
+Use UK English spelling everywhere: docs, comments, commit messages and
+user-facing text (colour, organisation, licence, centre, behaviour, -ise).
+Identifiers from other packages and the LSP protocol (`Initialize`,
+`semanticTokens`) and the `LICENSE` file keep their own spelling.
+
+Doc comments explain why, not just what.
 
 ## How requests and diagnostics run at once
 
