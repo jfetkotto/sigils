@@ -1,0 +1,164 @@
+package lspserver
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/sourcegraph/jsonrpc2"
+	"github.com/tliron/glsp"
+	protocol "github.com/tliron/glsp/protocol_3_16"
+)
+
+// scripted is a handler whose hovers block until released, recording what was
+// handled and in what order.
+type scripted struct {
+	events  chan string
+	release chan struct{}
+}
+
+func (h scripted) Handle(c *glsp.Context) (any, bool, bool, error) {
+	h.events <- "start " + c.Method
+	if c.Method == "textDocument/hover" {
+		<-h.release
+		h.events <- "end " + c.Method
+	}
+	return nil, true, true, nil
+}
+
+// Requests run together; an edit waits for those sent before it, and one sent
+// after the edit waits for the edit.
+func TestServeHoldsEditsForEarlierRequests(t *testing.T) {
+	h := scripted{make(chan string, 16), make(chan struct{})}
+	client, server := net.Pipe()
+	served := make(chan struct{})
+	go func() { Serve(h, server); close(served) }()
+	ctx := context.Background()
+	conn := jsonrpc2.NewConn(ctx, jsonrpc2.NewBufferedStream(client, jsonrpc2.VSCodeObjectCodec{}),
+		jsonrpc2.HandlerWithError(func(context.Context, *jsonrpc2.Conn, *jsonrpc2.Request) (any, error) { return nil, nil }))
+	next := func(want string) {
+		t.Helper()
+		select {
+		case got := <-h.events:
+			if got != want {
+				t.Fatalf("got %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("nothing happened, want %q", want)
+		}
+	}
+	quiet := func() {
+		t.Helper()
+		select {
+		case got := <-h.events:
+			t.Fatalf("%q while requests were running", got)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	var calls []jsonrpc2.Waiter
+	call := func(method string) {
+		t.Helper()
+		w, err := conn.DispatchCall(ctx, method, struct{}{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls = append(calls, w)
+	}
+	call("textDocument/hover")
+	next("start textDocument/hover")
+	call("textDocument/hover") // runs although the first has not ended
+	next("start textDocument/hover")
+	// Writing to a pipe blocks until read, which the waiting server won't do.
+	sent := make(chan error, 1)
+	go func() {
+		err := conn.Notify(ctx, "textDocument/didChange", struct{}{})
+		if err == nil {
+			err = conn.Notify(ctx, "textDocument/didSave", struct{}{})
+		}
+		sent <- err
+	}()
+	quiet()
+	h.release <- struct{}{}
+	next("end textDocument/hover")
+	quiet() // one is still running
+	h.release <- struct{}{}
+	next("end textDocument/hover")
+	next("start textDocument/didChange")
+	next("start textDocument/didSave")
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range calls {
+		if err := w.Wait(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := conn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-served
+}
+
+// The reading requests run at once with one another, with edits and with the
+// diagnostics pass; for -race.
+func TestRequestsAtOnceWithEdits(t *testing.T) {
+	const uri = "file:///t.sv"
+	const text = `package p; typedef struct packed { logic [7:0] a; } s_t; localparam int N = 4; endpackage
+module m import p::*; (input logic a, output logic b); s_t s; logic [N-1:0] v;
+  assign b = a; assign v = s.a;
+endmodule
+`
+	h := newSemanticHarness(t)
+	s := h.s
+	h.done = make(chan struct{}, 10000)
+	openText(t, s, uri, text)
+	at := protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: uri}, Position: protocol.Position{Line: 2, Character: 13}}
+	doc := at.TextDocument
+	var wg sync.WaitGroup
+	run := func(f func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 150 {
+				f()
+			}
+		}()
+	}
+	run(func() { _, _ = s.TextDocumentHover(nil, &protocol.HoverParams{TextDocumentPositionParams: at}) })
+	run(func() {
+		_, _ = s.TextDocumentDefinition(nil, &protocol.DefinitionParams{TextDocumentPositionParams: at})
+	})
+	run(func() {
+		_, _ = s.TextDocumentReferences(nil, &protocol.ReferenceParams{TextDocumentPositionParams: at})
+	})
+	run(func() {
+		_, _ = s.TextDocumentDocumentHighlight(nil, &protocol.DocumentHighlightParams{TextDocumentPositionParams: at})
+	})
+	run(func() {
+		_, _ = s.TextDocumentSemanticTokensFull(nil, &protocol.SemanticTokensParams{TextDocument: doc})
+	})
+	run(func() { _, _ = s.TextDocumentDocumentSymbol(nil, &protocol.DocumentSymbolParams{TextDocument: doc}) })
+	run(func() { _, _ = s.TextDocumentFoldingRange(nil, &protocol.FoldingRangeParams{TextDocument: doc}) })
+	run(func() {
+		_, _ = s.TextDocumentCompletion(nil, &protocol.CompletionParams{TextDocumentPositionParams: at})
+	})
+	run(func() {
+		_, _ = s.TextDocumentSignatureHelp(nil, &protocol.SignatureHelpParams{TextDocumentPositionParams: at})
+	})
+	run(func() {
+		_, _ = s.TextDocumentRename(nil, &protocol.RenameParams{TextDocumentPositionParams: at, NewName: "z"})
+	})
+	run(func() { _, _ = s.WorkspaceSymbol(nil, &protocol.WorkspaceSymbolParams{Query: "m"}) })
+	n := 0
+	run(func() {
+		n++
+		_ = s.TextDocumentDidChange(nil, &protocol.DidChangeTextDocumentParams{
+			TextDocument:   protocol.VersionedTextDocumentIdentifier{TextDocumentIdentifier: doc, Version: protocol.Integer(n + 1)},
+			ContentChanges: []any{protocol.TextDocumentContentChangeEventWhole{Text: text + fmt.Sprintf("// %d\n", n)}},
+		})
+	})
+	wg.Wait()
+}

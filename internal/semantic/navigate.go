@@ -93,8 +93,7 @@ func (s *Service) Definition(uri string, line, character int) (locs []Location, 
 			locs, ok = nil, false
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s = s.view()
 	nav := s.navLocked()
 	ref, found := nav.at(uri, line, character)
 	if !found {
@@ -117,8 +116,7 @@ func (s *Service) References(uri string, line, character int, includeDeclaration
 			locs, ok = nil, false
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s = s.view()
 	nav := s.navLocked()
 	ref, found := nav.at(uri, line, character)
 	if !found {
@@ -171,8 +169,7 @@ func (s *Service) RenameLocations(uri string, line, character int, name string) 
 			locs, ok = nil, false
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s = s.view()
 	nav := s.navLocked()
 	ref, found := nav.at(uri, line, character)
 	if !found {
@@ -198,8 +195,7 @@ func (s *Service) RenameLocations(uri string, line, character int, name string) 
 // SymbolKindAt names the kind of the symbol the model resolves at the position
 // ("argument", "variable", ...), "" when it is not a symbol or is a definition.
 func (s *Service) SymbolKindAt(uri string, line, character int) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s = s.view()
 	ref, found := s.navLocked().at(uri, line, character)
 	if !found {
 		return ""
@@ -210,8 +206,10 @@ func (s *Service) SymbolKindAt(uri string, line, character int) string {
 	return ""
 }
 
+// navLocked is a view's index of names, built by whoever asks first.
 func (s *Service) navLocked() *navIndex {
-	s.fileLocked("") // rebuild the model if the workspace changed
+	s.navMu.Lock()
+	defer s.navMu.Unlock()
 	if s.nav != nil && s.navGen == s.gen {
 		return s.nav
 	}

@@ -54,8 +54,7 @@ func (s *Service) SemanticTokens(uri string) (tokens []SemToken) {
 			tokens = nil
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s = s.view()
 	nav := s.navLocked()
 	var last Location
 	for _, r := range nav.byFile[uri] {
