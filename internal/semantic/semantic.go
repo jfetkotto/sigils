@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/jfetkotto/svparse/v2/ast"
@@ -47,7 +46,7 @@ type Service struct {
 	// generation, if set, reads the generation Source's snapshot would have.
 	generation func() uint64
 
-	mu         sync.Mutex
+	mu         lock
 	gen        uint64
 	built      bool
 	comp       *sema.Compilation
@@ -76,7 +75,7 @@ type Service struct {
 }
 
 // New returns a Service reading its trees from source.
-func New(source Source) *Service { return &Service{source: source} }
+func New(source Source) *Service { return &Service{source: source, mu: newLock()} }
 
 // SetGeneration gives the service a cheap way to read the generation of the
 // workspace, so a request that finds the model current does not have to take a
@@ -114,14 +113,17 @@ type Entry struct {
 
 // Describe resolves the position (line and character are the zero-based LSP
 // values, characters in UTF-16 units, as svparse positions are) in uri. word
-// is the identifier under the cursor, "" if none.
+// is the identifier under the cursor, "" if none. ok is false when there is
+// nothing to say, or the model is busy (see queryPatience).
 func (s *Service) Describe(uri string, line, character int, word string) (info Info, ok bool) {
 	defer func() {
 		if recover() != nil { // hover must never take the server down
 			info, ok = Info{}, false
 		}
 	}()
-	s.mu.Lock()
+	if !s.mu.lockWithin(queryPatience) {
+		return Info{}, false
+	}
 	defer s.mu.Unlock()
 	file := s.fileLocked(uri)
 	var at found

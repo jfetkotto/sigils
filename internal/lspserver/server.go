@@ -85,6 +85,15 @@ type Server struct {
 	tokMu  sync.Mutex
 	tokens map[string]cachedTokens
 
+	// coloured is the semantic highlighting last worked out for each open
+	// document, and colourBehind is set once a request has been answered from
+	// it instead of from the model. call and refreshColours, guarded by mu like
+	// notify, are how the client is then asked to request it again.
+	coloured       map[string]colouring
+	colourBehind   bool
+	call           glsp.CallFunc
+	refreshColours bool
+
 	// watchDebounce is set once by NewServer -- see defaultWatchDebounce.
 	watchDebounce time.Duration
 	// macroTimer brings files up to date macroDebounce after a `define

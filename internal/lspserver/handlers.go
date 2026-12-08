@@ -32,6 +32,7 @@ const ServerName = "sigils"
 func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializeParams) (any, error) {
 	if glspCtx != nil {
 		s.setNotify(glspCtx.Notify)
+		s.setRefresh(glspCtx.Call, clientRefreshesColours(params))
 	}
 
 	root, err := workspace.FindRoot(initializeSearchStart(params))

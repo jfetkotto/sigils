@@ -86,14 +86,17 @@ func (n *navIndex) merge() {
 // Definition returns where the name at the position is declared, resolved by
 // the semantic model: through scopes, imports, packages, instance ports and
 // parameters, and class members, instead of by spelling. ok is false when the
-// position is not on a name the model resolves.
+// position is not on a name the model resolves, or the model is busy (see
+// queryPatience).
 func (s *Service) Definition(uri string, line, character int) (locs []Location, ok bool) {
 	defer func() {
 		if recover() != nil {
 			locs, ok = nil, false
 		}
 	}()
-	s.mu.Lock()
+	if !s.mu.lockWithin(queryPatience) {
+		return nil, false
+	}
 	defer s.mu.Unlock()
 	nav := s.navLocked()
 	ref, found := nav.at(uri, line, character)
@@ -110,14 +113,16 @@ func (s *Service) Definition(uri string, line, character int) (locs []Location, 
 // References returns every place the name at the position is used, and its
 // declaration when includeDeclaration is set. Two names that are spelt alike
 // but are different symbols (a local shadowing a port, the same signal name in
-// two modules) are told apart.
+// two modules) are told apart. ok is false as for Definition.
 func (s *Service) References(uri string, line, character int, includeDeclaration bool) (locs []Location, ok bool) {
 	defer func() {
 		if recover() != nil {
 			locs, ok = nil, false
 		}
 	}()
-	s.mu.Lock()
+	if !s.mu.lockWithin(queryPatience) {
+		return nil, false
+	}
 	defer s.mu.Unlock()
 	nav := s.navLocked()
 	ref, found := nav.at(uri, line, character)

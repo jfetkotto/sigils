@@ -48,14 +48,27 @@ type SemToken struct {
 // parameter a read-only variable, a function called inside a class a method,
 // and so on. The result is in source order. It is what a grammar cannot tell
 // apart: that `x` is a parameter and `y` a signal.
-func (s *Service) SemanticTokens(uri string) (tokens []SemToken) {
+func (s *Service) SemanticTokens(uri string) []SemToken {
+	s.mu.Lock()
+	return s.tokensAndUnlock(uri)
+}
+
+// TrySemanticTokens is SemanticTokens that gives up, with ok false, if the
+// model is busy (see queryPatience).
+func (s *Service) TrySemanticTokens(uri string) (tokens []SemToken, ok bool) {
+	if !s.mu.lockWithin(queryPatience) {
+		return nil, false
+	}
+	return s.tokensAndUnlock(uri), true
+}
+
+func (s *Service) tokensAndUnlock(uri string) (tokens []SemToken) {
+	defer s.mu.Unlock()
 	defer func() {
 		if recover() != nil {
 			tokens = nil
 		}
 	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	nav := s.navLocked()
 	var last Location
 	for _, r := range nav.byFile[uri] {

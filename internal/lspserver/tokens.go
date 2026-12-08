@@ -46,4 +46,5 @@ func (s *Server) forgetTokens(uri string) {
 	s.tokMu.Lock()
 	defer s.tokMu.Unlock()
 	delete(s.tokens, uri)
+	delete(s.coloured, uri)
 }

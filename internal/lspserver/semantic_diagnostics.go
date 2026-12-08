@@ -99,6 +99,7 @@ func (s *Server) refreshSemantic() {
 	if done := s.semanticDone; done != nil {
 		defer done()
 	}
+	defer s.askForColours()
 	s.mu.Lock()
 	dirty := s.semDirty
 	s.semDirty = make(map[string]bool)
