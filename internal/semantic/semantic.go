@@ -246,7 +246,9 @@ func (s *Service) fileLocked(uri string) *ast.File {
 	snap := s.source()
 	files, gen := snap.Files, snap.Generation
 	if !s.built || gen != s.gen {
-		comp := sema.NewCompilation(sema.Options{})
+		// Continue the last compilation: the scopes of files that did not change
+		// are kept, which is what lets elaboration keep its work.
+		comp := sema.NewCompilationFrom(s.comp, sema.Options{})
 		byURI := make(map[string]*ast.File, len(files))
 		for _, f := range files {
 			if len(snap.Included[f.Path]) > 0 {
@@ -586,7 +588,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 		return nil, false
 	}
 	if s.design == nil || s.designGen != s.gen {
-		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments})
+		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments, Previous: s.design})
 		if run.Err() != nil {
 			return nil, false // part of a design must not be kept
 		}

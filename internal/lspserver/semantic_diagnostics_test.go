@@ -59,7 +59,9 @@ func (h *semanticHarness) diagnostics(uri string) []protocol.Diagnostic {
 	return h.last[uri]
 }
 
-const inputDriven = "module m(input a);\n  assign a = 1'b0;\nendmodule\n"
+// An input variable cannot be driven from inside (LRM 23.3.3). A continuous
+// assignment to an input net is only a warning, so this uses a procedural one.
+const inputDriven = "module m(input logic a);\n  initial a = 1'b0;\nendmodule\n"
 
 func TestSemanticDiagnosticsArePublishedAndCleared(t *testing.T) {
 	h := newSemanticHarness(t)
