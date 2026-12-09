@@ -9,6 +9,8 @@ github.com/iancoleman/strcase v0.3.0 h1:nTXanmYxhfFAMjZL34Ov6gkzEsSJZ5DbhxWjvSAS
 github.com/iancoleman/strcase v0.3.0/go.mod h1:iwCmte+B7n89clKwxIoIXy/HfoL7AsD47ZCWhYzw7ho=
 github.com/jfetkotto/svparse/v2 v2.0.0-alpha.28 h1:Hf6Ggrd3pDs1dyYm8EzUXdMMkUao1xwlng7ek8kc1y4=
 github.com/jfetkotto/svparse/v2 v2.0.0-alpha.28/go.mod h1:dglWkahHewZ/ZAcLdDYbpHqWMLsY/O1AF3M8e+eqNdA=
+github.com/jfetkotto/svparse/v2 v2.0.0-alpha.30 h1:TZJ9YLCsQ+XzARUuHuqCExqljyjooYloKACTfJXos0Y=
+github.com/jfetkotto/svparse/v2 v2.0.0-alpha.30/go.mod h1:dglWkahHewZ/ZAcLdDYbpHqWMLsY/O1AF3M8e+eqNdA=
 github.com/lucasb-eyer/go-colorful v1.2.0 h1:1nnpGOrhyZZuNyfu1QjKiUICQ74+3FNCN69Aj6K7nkY=
 github.com/lucasb-eyer/go-colorful v1.2.0/go.mod h1:R4dSotOR9KMtayYi1e77YzuveK+i7ruzyGqttikkLy0=
 github.com/mattn/go-isatty v0.0.20 h1:xfD0iDuEKnDkl03q4limB+vH+GxLEtL/jb4xVJSWWEY=
