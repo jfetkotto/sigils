@@ -1,11 +1,11 @@
 package lspserver
 
 import (
-	"slices"
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/jfetkotto/svparse/v2/ast"
 	"github.com/jfetkotto/svparse/v2/diag"
 	"github.com/jfetkotto/svparse/v2/lint"
 
@@ -149,7 +149,7 @@ func (s *Server) refreshFull() {
 	s.semDiags = fresh
 	var changed []string
 	for uri, ds := range fresh {
-		if !slices.Equal(old[uri], ds) {
+		if !sameDiagnostics(old[uri], ds) {
 			changed = append(changed, uri)
 		}
 	}
@@ -179,7 +179,7 @@ func (s *Server) refreshScoped(dirty map[string]bool) {
 	var changed []string
 	for uri := range dirty {
 		ds := semanticDiagnostics(byFile[uri])
-		if slices.Equal(s.semDiags[uri], ds) {
+		if sameDiagnostics(s.semDiags[uri], ds) {
 			continue
 		}
 		changed = append(changed, uri)
@@ -198,16 +198,32 @@ func semanticDiagnostics(ds []diag.Diagnostic) []shownDiagnostic {
 	out := make([]shownDiagnostic, len(ds))
 	for i, d := range ds {
 		r := d.Range
-		endLine, endChar := r.EndLine, r.EndCharacter
-		if endLine < r.Line || (endLine == r.Line && endChar <= r.Character) {
-			endLine, endChar = r.Line, r.Character+1
-		}
+		endLine, endChar := visibleEnd(r)
 		out[i] = shownDiagnostic{
 			Line: r.Line, Character: r.Character, EndLine: endLine, EndCharacter: endChar,
 			Severity: lspSeverity(d.Severity), Code: d.Code, Message: d.Message,
 		}
+		for _, rel := range d.Related {
+			if !isFileURI(rel.Range.File) {
+				continue
+			}
+			el, ec := visibleEnd(rel.Range)
+			out[i].Related = append(out[i].Related, shownRelated{
+				URI: rel.Range.File, Line: rel.Range.Line, Character: rel.Range.Character,
+				EndLine: el, EndCharacter: ec, Message: rel.Message,
+			})
+		}
 	}
 	return out
+}
+
+// visibleEnd is the end of r, or one character past its start if r is empty
+// or backwards, so that the client has something to show.
+func visibleEnd(r ast.Position) (int, int) {
+	if r.EndLine < r.Line || (r.EndLine == r.Line && r.EndCharacter <= r.Character) {
+		return r.Line, r.Character + 1
+	}
+	return r.EndLine, r.EndCharacter
 }
 
 func lspSeverity(s diag.Severity) protocol.DiagnosticSeverity {
