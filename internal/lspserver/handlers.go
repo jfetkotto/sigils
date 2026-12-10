@@ -154,6 +154,9 @@ func (s *Server) Shutdown(_ *glsp.Context) error {
 	if s.macroTimer != nil {
 		s.macroTimer.Stop()
 	}
+	for _, t := range s.includerTimers {
+		t.Stop()
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -179,6 +182,7 @@ func (s *Server) TextDocumentDidOpen(_ *glsp.Context, params *protocol.DidOpenTe
 	// files -- see isFileURI.
 	if isFileURI(doc.URI) {
 		s.publishDiagnostics(s.index.SetFile(doc.URI, doc.Text))
+		s.rescanIncluder(doc.URI)
 	}
 	s.log.Infof("opened %s", doc.URI)
 	return nil
@@ -210,6 +214,7 @@ func (s *Server) TextDocumentDidChange(_ *glsp.Context, params *protocol.DidChan
 	}
 	if isFileURI(string(params.TextDocument.URI)) {
 		s.publishDiagnostics(s.index.SetFile(string(params.TextDocument.URI), text))
+		s.scheduleIncluder(string(params.TextDocument.URI))
 	}
 	return nil
 }
@@ -241,6 +246,7 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 		return nil
 	}
 	s.publishDiagnostics(s.index.SetFile(string(uri), string(data)))
+	s.rescanIncluder(string(uri))
 	return nil
 }
 

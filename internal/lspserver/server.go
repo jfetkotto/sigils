@@ -97,6 +97,13 @@ type Server struct {
 	macroDebounce time.Duration
 	macroDone     func()
 
+	// includerTimers holds, by includer URI, the rescan scheduleIncluder has
+	// waiting after an edit to a header it includes; guarded by mu.
+	// includerDone, if set, is called after each such rescan.
+	includerTimers   map[string]*time.Timer
+	includerDebounce time.Duration
+	includerDone     func()
+
 	// watchArmed, if set, is called each time watchFiles has registered all
 	// of its directories, so a test can wait for that instead of sleeping.
 	watchArmed func()
@@ -125,6 +132,9 @@ func NewServer(log commonlog.Logger) *Server {
 
 		watchDebounce: defaultWatchDebounce,
 		macroDebounce: defaultMacroDebounce,
+
+		includerTimers:   make(map[string]*time.Timer),
+		includerDebounce: defaultIncluderDebounce,
 	}
 	index.OnStaleMacros(s.scheduleMacros)
 	return s

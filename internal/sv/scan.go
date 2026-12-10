@@ -297,6 +297,17 @@ func scan(uri, text string, resolver IncludeResolver, opts preprocessor.Options)
 	res.macros, res.did = pre.Macros, effect{pre.References, pre.Written, pre.Cleared}
 
 	res.Diagnostics = diagnosticsByFile(uri, ppErrs, parseErrs)
+	if resolver != nil {
+		// Every header read in this scan gets an entry, empty if its text is
+		// clean here, so a rescan of its includer clears an error the header
+		// no longer has: a header's own scan does not report its diagnostics
+		// when a file of the unit includes it (see Index.SetFile).
+		for _, inc := range resolver.Resolved() {
+			if _, ok := res.Diagnostics[inc]; !ok {
+				res.Diagnostics[inc] = nil
+			}
+		}
+	}
 	res.Decls, res.imports, res.connections, res.links = declarationsFromAST(f)
 	res.File = f
 	res.Structure = structureFromAST(f)

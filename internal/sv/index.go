@@ -564,25 +564,37 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	var resolver IncludeResolver
 	opts := preprocessor.Options{InitialMacros: macros}
 	var res ScanResult
+	// inPlace is set for a header that a file of the unit includes: that
+	// file's scan reads the header where it is written, which is the only
+	// place a header of statements or a piece of a port list parses, so it
+	// alone gives the header (and what it includes) diagnostics.
+	inPlace := false
 	for {
 		ix.mu.RLock()
-		start, inUnit := ix.unitStartLocked(uri)
+		start, header, inUnit := ix.unitStartLocked(uri)
 		ix.mu.RUnlock()
+		inPlace = header && inUnit && !scoped
 		if inUnit && !scoped {
 			opts.Macros, opts.RecordReferences = start, true
+			if header {
+				opts.Macros = start.WithoutFile(uri)
+			}
 		}
 		if factory != nil {
 			resolver = factory()
 		}
 		res = scan(uri, text, resolver, opts)
 		ix.mu.RLock()
-		now, _ := ix.unitStartLocked(uri)
+		now, _, _ := ix.unitStartLocked(uri)
 		ix.mu.RUnlock()
 		if !inUnit || now == start {
 			break // else a propagation moved the start while this scan ran
 		}
 	}
 	declsByURI, occs, diagsByURI := res.Decls, res.Occurrences, res.Diagnostics
+	if inPlace {
+		diagsByURI = nil
+	}
 	importsByURI, connsByURI, memberLinks := res.imports, res.connections, res.links
 
 	// Group occurrences by name outside the lock; occurrencesFromSVParseTokens

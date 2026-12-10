@@ -271,3 +271,70 @@ func TestUnitUndefineAll(t *testing.T) {
 	w.edit("clear.sv", "`undefineall\n")
 	w.check(t, "use.sv", "X pa")
 }
+
+// A header that only a file of the unit includes, and that uses macros the
+// includer defined first, is scanned on its own from what the includer leaves
+// (as the server does for every header it finds through `include), not from
+// nothing: it must not report the macros as unknown. Covers a header reached
+// through another header, and one with an include guard.
+func TestUnitHeaderScannedOnItsOwn(t *testing.T) {
+	defs := "`ifndef DEFS_SVH\n`define DEFS_SVH\n`define DECL(n) localparam int n = 8;\n`endif\n"
+	body := "`ifndef BODY_SVH\n`define BODY_SVH\n`DECL(WIDTH)\nlocalparam int DEPTH = `DECL_W;\n`include \"inner.svh\"\n`endif\n"
+	inner := "`DECL(INNER)\n"
+	pkg := "`include \"defs.svh\"\n`define DECL_W 4\npackage pa;\n  `include \"body.svh\"\nendpackage\n"
+	w := newUnitWorkspace([]string{"pkg.sv"}, texts(
+		"defs.svh", defs, "body.svh", body, "inner.svh", inner, "pkg.sv", pkg,
+	))
+	for _, h := range []string{"defs.svh", "body.svh", "inner.svh"} {
+		w.ix.SetFile("file:///"+h, w.texts["file:///"+h])
+	}
+	for _, f := range []string{"pkg.sv", "body.svh", "inner.svh"} {
+		if d := w.ix.Diagnostics("file:///" + f); len(d) != 0 {
+			t.Errorf("%s: %+v", f, d)
+		}
+	}
+	w.check(t, "body.svh", "DEPTH WIDTH")
+	w.check(t, "inner.svh", "INNER")
+}
+
+// A header that only parses where it is included (here, case items inside an
+// always block) takes its diagnostics from its includer's scan, never from its
+// own: an error in it is reported at the header's line, and a rescan of the
+// includer clears it once fixed.
+func TestUnitHeaderDiagnosticsComeFromItsIncluder(t *testing.T) {
+	items := "2'd0: y = 1'b0;\ndefault: y = 1'b1;\n"
+	top := "module m (input logic [1:0] x, output logic y);\n  always_comb begin\n    case (x)\n      `include \"items.svh\"\n    endcase\n  end\nendmodule\n"
+	w := newUnitWorkspace([]string{"top.sv"}, texts("items.svh", items, "top.sv", top))
+	items_ := "file:///items.svh"
+	w.ix.SetFile(items_, items)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh after its own scan: %+v", d)
+	}
+	if inc, ok := w.ix.UnitIncluder(items_); !ok || inc != "file:///top.sv" {
+		t.Errorf("UnitIncluder = %q, %v", inc, ok)
+	}
+	if _, ok := w.ix.UnitIncluder("file:///top.sv"); ok {
+		t.Error("a file of the unit has no includer")
+	}
+
+	broken := "2'd0: y = ;\ndefault: y = 1'b1;\n"
+	w.texts[items_] = broken
+	w.ix.SetFile(items_, broken)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh's own scan reported %+v", d)
+	}
+	w.ix.SetFile("file:///top.sv", top)
+	if d := w.ix.Diagnostics(items_); len(d) == 0 || d[0].Line != 0 {
+		t.Errorf("items.svh after its includer's scan: %+v", d)
+	}
+	if d := w.ix.Diagnostics("file:///top.sv"); len(d) != 0 {
+		t.Errorf("top.sv: %+v", d)
+	}
+
+	w.texts[items_] = items
+	w.ix.SetFile(items_, items)
+	w.ix.SetFile("file:///top.sv", top)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh once fixed: %+v", d)
+	}
+}
