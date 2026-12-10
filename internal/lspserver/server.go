@@ -22,17 +22,21 @@ import (
 // Beyond what glsp's protocol.Handler already manages (initialize/shutdown
 // gating), it tracks: whether shutdown preceded exit (for the process exit
 // code), the resolved workspace root/config/discoverer, the declaration
-// index that backs goto-definition, and the cancel func for the background
-// indexing/file-watching goroutine started at Initialize.
+// index that backs goto-definition, the semantic service (sem) and the
+// debounced semantic diagnostics pass that publishes its results (semDiags
+// and its timers), the debounced macro rescan, and the cancel func for the
+// background indexing/file-watching goroutine started at Initialize.
 type Server struct {
 	log   commonlog.Logger
 	docs  *document.Store
 	index *sv.Index
 	// includes remembers where includes were found and their text, between scans.
 	includes *includeCache
-	// sem answers what names and expressions mean (types, widths, constant
-	// values) from svparse's semantic model; hover shows that beside the
-	// declaration the index finds.
+	// sem is the semantic service over svparse's semantic model. It answers
+	// what names and expressions mean (types, widths, constant values) for
+	// hover, runs the semantic, elaboration and lint diagnostics, answers
+	// definition, references and rename when semanticNavigation is on, and
+	// produces the semantic tokens.
 	sem *semantic.Service
 
 	mu               sync.Mutex

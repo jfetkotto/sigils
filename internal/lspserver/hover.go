@@ -14,7 +14,10 @@ import (
 // goto-definition does (see sv.Index.HoverInfo) and formats what the
 // index knows about it: its kind, its port list if it's a module/
 // interface/program, and its argument list (with real parsed types) if
-// it's a function/task.
+// it's a function/task. hoverResult then appends the semantic model's reading
+// of the position (resolved type, width, sign, constant value; see
+// withSemantic), which is shown whether or not semanticNavigation is on and
+// can be the whole hover when the index knows no declaration.
 //
 // A named port connection's port name (".clk(" at an instantiation site)
 // or a parameter override's name (".WIDTH(") is checked first, mirroring
@@ -395,8 +398,9 @@ func argSummary(args []sv.Port) string {
 }
 
 // TextDocumentDocumentHighlight highlights every occurrence of the
-// identifier under the cursor within the current file. It uses the same
-// scope-aware resolution as references/rename (see scopedOccurrences) and
+// identifier under the cursor within the current file. It always uses the
+// lexical scope-aware resolution of the references fallback (see
+// scopedOccurrences), never the semantic model, and
 // then additionally filters to this file, since a highlight is a
 // within-document visual aid even when the symbol itself is referenceable
 // workspace-wide (e.g. a module name).

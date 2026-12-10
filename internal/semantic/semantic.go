@@ -1,8 +1,11 @@
-// Package semantic answers "what does this mean?" questions about a position
-// in the workspace using svparse's semantic model (sema): the resolved type
-// of the expression under the cursor and its constant value, beside what the
-// declaration index already knows about the name. It is built lazily from
-// the parse trees the index keeps, and rebuilt only when they change.
+// Package semantic is sigils' use of svparse's semantic model (sema), the
+// elaborator (elab) and the lint rules. It answers "what does this mean?" for
+// a position (the resolved type of the expression under the cursor and its
+// constant value, beside what the declaration index already knows about the
+// name), produces the semantic, elaboration and lint diagnostics, answers
+// definition, references and rename (navigate.go), and classifies names for
+// semantic tokens (tokens.go). Models are built lazily from the parse trees
+// the index keeps, and rebuilt only when they change.
 package semantic
 
 import (
@@ -119,9 +122,10 @@ func (s *Service) view() *Service {
 // whole Snapshot to find that out.
 func (s *Service) SetGeneration(gen func() uint64) { s.generation, s.checker.generation = gen, gen }
 
-// Info is what the semantic model knows about a position. Either part may be
-// absent: a keyword has neither, a declaration's name has only Symbol, and an
-// operator inside an expression has only Expr.
+// Info is what the semantic model knows about a position. Each part may be
+// absent: a keyword has none, a declaration's name has only Symbol, and an
+// operator inside an expression has Expr and, if it is enclosed by another
+// expression, Parent.
 type Info struct {
 	// Symbol describes the name under the cursor when it resolves to
 	// something with a type or a value (a signal, a port, a parameter).

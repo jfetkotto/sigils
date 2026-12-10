@@ -166,7 +166,9 @@ type ownedLink struct {
 // "Scope-aware" here does not mean full LRM-compliant elaboration -- see
 // resolveRefsLocked's own doc comment for the precise, ordered resolution
 // steps (qualified lookup, scope-chain walk, this file's own `include d
-// files, then a Kind-restricted global fallback).
+// files, then a Kind-restricted global fallback). With the semanticNavigation
+// setting, internal/semantic answers definition, references and rename from
+// svparse's semantic model first and this index is the fallback.
 //
 // Beyond declarations, Index also tracks every identifier *occurrence*
 // (see Occurrence, occByName below), built by the same Scan call
@@ -531,8 +533,12 @@ func (ix *Index) IsReference(uri string) bool {
 	return ix.scopes[uri].Reference
 }
 
-// SetFile rescans text for declarations and occurrences, replacing uri's
-// prior entries in all three, and returns every URI touched (own key set
+// SetFile rescans text and replaces uri's entries: declarations, occurrences,
+// diagnostics, the parse tree, the outline structure, lint suppression
+// directives, imports, instantiation connections, member links and the
+// dependency-graph entry. It bumps the tree generation for a design file,
+// handles the shared unit's macros and file scope, and may call onStale. It
+// returns every URI touched (own key set
 // of both declsByURI and diagsByURI -- they can differ, e.g. an `include d
 // file that's entirely malformed has diagnostics but no declarations),
 // which the caller uses to know which URIs need textDocument/
@@ -1048,10 +1054,10 @@ func (ix *Index) Lookup(name string) ([]Location, bool) {
 // virtual/DPI-import, no body -- see Declaration.Prototype), this also
 // looks globally for a same-name, same-kind declaration that does have a
 // body, and prefers that: "definition" should mean the real body when one
-// is known, even though our lexical scanner doesn't track the
-// class-qualified cross-reference between an extern prototype and its
-// out-of-line "function Class::method(...); ... endfunction" body -- it
-// only recognizes the prototype and the body as two same-named entries.
+// is known. The prototype and its out-of-line
+// "function Class::method(...); ... endfunction" body are two same-named
+// entries here; they are not linked through Declaration.ClassScope, so this
+// search is by name and kind.
 func (ix *Index) FindDefinition(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]Location, bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -1349,8 +1355,7 @@ func (ix *Index) resolveAnyRefsLocked(uri string, line, character int, word, qua
 // character) in uri: a file-scope import (Parent == -1) is visible
 // everywhere in the file -- approximating SV's real compilation-unit
 // ($unit) import scoping, since this index has no cross-file compilation-
-// unit model (see the package doc comment on "declaration-grade, not full
-// elaboration"). A container-scoped import (a header or body import
+// unit model (see Index's doc comment on what "scope-aware" means). A container-scoped import (a header or body import
 // inside a module/interface/program/class/package) is visible within that
 // container and its descendants only -- checked by walking (line,
 // character)'s own container-ancestor chain, the same chain
@@ -2445,7 +2450,9 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 // FindDefinition is: every matching name anywhere in the workspace is a
 // candidate, since narrowing that down correctly would need the same
 // reachability information a real elaborator has and this lexical index
-// doesn't. A name that happens to be declared multiple times (e.g. a
+// doesn't. CompleteSymbolsAt applies the one restriction that does not need
+// it: a class member the cursor cannot access (local or protected, LRM 8.18)
+// is left out. A name that happens to be declared multiple times (e.g. a
 // prototype and its out-of-line body) is only returned once.
 //
 // truncated reports that at least one further match existed beyond limit,

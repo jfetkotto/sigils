@@ -2,17 +2,18 @@
 // nesting, and the word under a cursor. Declarations come from
 // svparse (github.com/jfetkotto/svparse/v2) -- a real lexer, preprocessor
 // (macro expansion, conditional compilation, `include resolution), and
-// declaration-grade parser -- via Scan, which translates svparse's AST
+// full parser (declarations, expressions, statements, generate constructs,
+// assertions) -- via Scan, which translates svparse's AST
 // into this package's own flat Declaration/Occurrence model. This package
-// itself still does no parsing of its own: it's an adapter over svparse's
+// does no parsing of its own: it's an adapter over svparse's
 // output plus the workspace-scoped index/resolution logic (Index) built on
 // top of it, the same separation svparse itself uses between its
 // token/lexer, ast/parser package pairs.
 //
-// svparse's parser is declaration-grade, not a full grammar (statement/
-// expression bodies inside a function or task are recognized and skipped,
-// never parsed) -- see Index's own doc comment for what "scope-aware"
-// means built on top of that.
+// Scan collects declarations, name occurrences and outline structure; nested
+// blocks and statements are not indexed here, and ScanResult.File keeps the
+// whole tree for internal/semantic. See Index's own doc comment for what
+// "scope-aware" means for the lexical index built on top of that.
 package sv
 
 import (
@@ -389,7 +390,7 @@ func ScanDeclarations(uri, text string) []Declaration {
 // statements (see importDecl) are bucketed the same way, in a parallel map.
 //
 // Parent indices are always scoped to their own bucket (Declaration.Parent
-// is a same-slice index, inherited from the flat scanner this replaced).
+// is a same-slice index).
 // A declaration whose File differs from its lexical parent's -- the first
 // declaration on the far side of an `include boundary -- starts a fresh,
 // file-scoped (Parent -1) entry in its own bucket, since that flat
@@ -478,8 +479,9 @@ func recordMemberLink(links *[]memberLink, containerURI string, containerIdx int
 // local name), plus its named connections/overrides appended to
 // connBuckets[uri] as connectionSite side channels, consulted only by
 // Index's instantiation-connection scoping (find-references/rename).
-// Remaining node kinds with no useful representation in any model
-// (constraints) are still silently skipped.
+// Node kinds this index has no representation for (constraints, covergroups,
+// assertions, clocking blocks, primitives) are skipped here; internal/semantic
+// reads them from the tree.
 func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaration, impBuckets map[string][]importDecl, connBuckets map[string][]connectionSite, links *[]memberLink) {
 	switch n := d.(type) {
 	case *ast.Container:
@@ -513,7 +515,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 		walkDecls(n.Body, uri, idx, buckets, impBuckets, connBuckets, links)
 
 	// Generate constructs add no outline level: their contents belong to the
-	// enclosing scope, as they did when svparse flattened them.
+	// enclosing scope.
 	case *ast.GenerateRegion:
 		walkDecls(n.Body, uri, parent, buckets, impBuckets, connBuckets, links)
 	case *ast.GenerateBlock:
@@ -579,12 +581,11 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 		// name the way a class's members would be. Struct/union members
 		// get no such treatment: they're only reachable through the
 		// struct/union type itself (recorded on the Declaration below, as
-		// Fields, for hover display) -- this package still doesn't model
-		// field-access reference resolution ("instance.field"). Completion
-		// after "instance." is a lighter-weight problem than resolution,
-		// though, and IS handled -- see Declaration.TypeName and
-		// Index.StructFields -- since it only needs the receiver's own
-		// declared type, not the field reference itself.
+		// Fields, for hover display). A field access through a receiver of
+		// known type ("instance.field") is resolved by the Index (see
+		// Declaration.TypeName, Index.StructFields and
+		// Index.ScopedOccurrencesForStructField); a longer chain such as
+		// "a.b.c" is not resolved.
 		var enumLabels, enumValues []string
 		if e, ok := n.Underlying.(*ast.Enum); ok {
 			enumLabels, enumValues = enumMemberTexts(e.Members)
@@ -855,8 +856,8 @@ func modportDetail(ports []ast.ModportPort) string {
 // formatType renders t as a human-readable string (e.g. "logic [7:0]",
 // "unsigned int", "my_pkg::my_type_t") for use in Port.Detail -- a
 // presentation reconstruction, not a token-for-token echo of the source
-// (dimension bounds are re-joined from their raw token spans with no
-// original whitespace preserved).
+// (dimension bounds are printed from their parsed expressions with
+// ast.ExprString, so no original whitespace is preserved).
 func formatType(t ast.Type) string {
 	var b strings.Builder
 	if t.Signed {
@@ -1121,10 +1122,10 @@ func IsIdentifier(name string) bool {
 }
 
 // IsKeyword reports whether name is one of SystemVerilog's reserved words
-// (IEEE 1800-2017 Annex B.6). Exposed here (wrapping svparse/token's own
-// Keywords map, the same pattern UTF16Len already uses for svparse/token's
-// UTF16Len) so lspserver can guard against renaming a keyword occurrence
-// without importing svparse directly -- ScopedOccurrences deliberately
+// (IEEE 1800-2017 Annex B.6). It wraps svparse/token's own Keywords map
+// (the same pattern UTF16Len uses) so there is one keyword table, and
+// lspserver guards against renaming a keyword occurrence with it --
+// ScopedOccurrences deliberately
 // includes keyword tokens (see occurrencesFromSVParseTokens), so a rename
 // request positioned on one would otherwise happily rewrite every
 // occurrence of, say, "module" in the workspace.

@@ -10,7 +10,11 @@ import (
 )
 
 // publishDiagnostics republishes textDocument/publishDiagnostics for every
-// URI in uris, reading each one's current diagnostics from the index --
+// URI in uris (see publish for what a URI shows: its syntax errors, or the
+// semantic diagnostics when it has none), then records the design files as
+// dirty and arms the debounced semantic pass (scheduleSemantic), whose results
+// are published once it finishes. A reference file shows diagnostics only while
+// it is open. It is
 // called after any Index.SetFile (with its returned touchedURIs) or
 // Index.RemoveFile (with just the removed URI, so its diagnostics clear
 // client-side) changes what a file's diagnostics are. A no-op before

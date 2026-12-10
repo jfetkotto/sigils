@@ -10,10 +10,12 @@ import (
 )
 
 // TextDocumentReferences finds every occurrence relevant to the
-// identifier under the cursor (see scopedOccurrences for exactly what
+// identifier under the cursor. With semanticNavigation on it asks the
+// semantic model first (semanticReferences); otherwise, or when that has no
+// answer, it uses the lexical index (see scopedOccurrences for exactly what
 // "relevant" means -- workspace-wide for a module/class/etc., restricted
-// to the enclosing module/interface/program when that's safe). When
-// IncludeDeclaration is false, occurrences that are themselves a
+// to the enclosing module/interface/program when that's safe). On the lexical
+// path, when IncludeDeclaration is false, occurrences that are themselves a
 // declaration site of that name (anywhere within the already-computed
 // result set) are filtered out.
 func (s *Server) TextDocumentReferences(_ *glsp.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
@@ -65,9 +67,12 @@ func excludeDeclarationSites(locs []protocol.Location, declLocs []sv.Location, h
 	return filtered
 }
 
-// TextDocumentRename renames the identifier under the cursor everywhere
-// scopedOccurrences finds it relevant (always including declaration
-// sites, unlike references). The scope restriction cuts down false
+// TextDocumentRename renames the identifier under the cursor everywhere it is
+// relevant (always including declaration sites, unlike references). With
+// semanticNavigation on it uses the semantic model when that resolves the name
+// (semanticRenameLocations, which declines when any indexed file has a syntax
+// error or the name is used in a "with" clause); otherwise it uses what
+// scopedOccurrences finds. The scope restriction cuts down false
 // positives for module-internal names, but class/package members and
 // file-scope declarations still search the whole workspace (see
 // sv.Index.ScopedOccurrences) -- most editors show the resulting

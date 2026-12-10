@@ -13,7 +13,9 @@ import (
 )
 
 // buildIndex enumerates every source file the given discoverer resolves
-// and scans each for declarations, returning what it found so the caller
+// and scans each for declarations, occurrences and the parse tree. It also
+// registers the reference files' scopes and builds the shared macro unit
+// (shareMacros). It returns the discovered file list so the caller
 // can arm file watches against the same set. It's kicked off in the
 // background from Initialize -- a real company workspace's file set can be
 // large enough that blocking the LSP handshake on it would hang the
@@ -116,8 +118,8 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 // bulk rescan (startup indexing, include discovery, the watcher's
 // debounced batch and the cascade after a header save) goes through it:
 // each file's read and scan is independent of the others, Index.SetFile is
-// thread-safe, and its tokenize pass (the expensive part) runs before it
-// takes the index lock.
+// thread-safe, and its preprocess, parse and adapt pass (the expensive part)
+// runs before it takes the index lock.
 //
 // Cancelling ctx stops new calls from starting, so Shutdown never has to
 // wait out a full pass; calls already running finish.
