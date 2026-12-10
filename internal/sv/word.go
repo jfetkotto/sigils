@@ -12,9 +12,11 @@ import (
 // by QualifierAt to check what precedes it). It operates on raw line text
 // without comment/string awareness -- a position inside a comment or
 // string literal that happens to spell a real declaration name will still
-// resolve. That's an accepted simplification: this package does lexical
+// resolve. That's an accepted simplification: WordAt does lexical
 // scanning, not parsing, so it has no notion of "inside a comment" at an
-// arbitrary cursor position without re-tokenizing the whole prefix.
+// arbitrary cursor position without re-tokenizing the whole prefix. WordAt and
+// the other ...At/...In helpers here work on the text under the cursor, which
+// may be mid-edit and unparseable; they do not use the parse tree.
 func WordAt(text string, line, character int) (word string, start int, ok bool) {
 	lineText, ok := lineAt(text, line)
 	if !ok {

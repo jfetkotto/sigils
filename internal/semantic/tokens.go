@@ -45,7 +45,7 @@ type SemToken struct {
 
 // SemanticTokens classifies every name in uri that the semantic model
 // resolves: a package is a namespace, a typedef a type, a port a property, a
-// parameter a read-only variable, a function called inside a class a method,
+// parameter a read-only variable, a function or task declared in a class a method,
 // and so on. The result is in source order. It is what a grammar cannot tell
 // apart: that `x` is a parameter and `y` a signal.
 func (s *Service) SemanticTokens(uri string) (tokens []SemToken) {

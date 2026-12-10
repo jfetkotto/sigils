@@ -145,9 +145,8 @@ func (d *FilelistDiscoverer) Defines() map[string]string {
 
 // discoveryState accumulates everything one Files() call discovers across
 // its recursive expand calls -- bundled into one struct rather than passed
-// as several separate parameters, now that expand needs to thread through
-// +incdir+/+define+ capture alongside the file/filelist dedup sets it
-// already tracked.
+// as several separate parameters, since expand threads
+// +incdir+/+define+ capture through alongside the file/filelist dedup sets.
 type discoveryState struct {
 	seenFilelists   map[string]bool
 	seenSources     map[string]bool

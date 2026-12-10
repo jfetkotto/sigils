@@ -50,10 +50,11 @@ type Config struct {
 	// way.
 	CarryMacros *bool `yaml:"carryMacros,omitempty"`
 
-	// SemanticNavigation makes go-to-definition and find-references answer
-	// from svparse's semantic model (scopes, imports, instance ports and
+	// SemanticNavigation makes go-to-definition, find-references and rename
+	// answer from svparse's semantic model (scopes, imports, instance ports and
 	// parameters) instead of by lexical lookup, falling back to the lexical
-	// answer where the model has none. Off unless true: the lexical lookup
+	// answer, per request, where the model has none (rename also falls back
+	// when any indexed file has a syntax error). Off unless true: the lexical lookup
 	// works on any text, including a file that is mid-edit, while the model
 	// only resolves what parses.
 	SemanticNavigation *bool `yaml:"semanticNavigation,omitempty"`

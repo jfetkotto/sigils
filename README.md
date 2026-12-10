@@ -1,6 +1,6 @@
 # sigils
 
-A SystemVerilog language server, built on [`svparse` v2](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport). svparse v2 is currently pinned at a pre-release (`v2.0.0-alpha.1`).
+A SystemVerilog language server, built on [`svparse` v2](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport). svparse v2 is pinned at a pre-release (see `go.mod`).
 
 The name is a backronym (**S**till **I**ndexing, **G**ive **I**t **L**onger, **S**orry), or maybe it's that sigils are magical symbols, who knows?
 
@@ -104,14 +104,13 @@ lint:
 
 `lint: {enabled: false}` turns them off. A single finding can be silenced in the source with `// svparse: disable=<rule>` (this line), `disable-next-line=<rule>` or `disable-file=<rule>`. Lint stops with the semantic diagnostics when `semanticDiagnostics: false`.
 
-Go-to-definition and find-references can be answered from svparse's semantic model, which resolves names through scopes, imports, packages, instance ports and parameters and class members instead of by spelling, and tells apart same-named symbols (a local shadowing a port, one signal name in two modules). It is off by default; turn it on with `semanticNavigation: true`. Where the model has no answer (a file that does not parse, an `import` line) the lexical lookup answers as before. The first request after an edit rebuilds the index of the whole workspace (about 11 ms on the benchmark workspace). Rename follows the model too when it resolves the name: it renames the references the model resolved, the member selects of that name it could not resolve and, for a function or task argument, the sites that name it in a call. It stays lexical, with the same filtering as find-references, when a file does not parse, when the name is written in a `with` clause (LRM 18.7), or when the model has no answer.
+Go-to-definition and find-references can be answered from svparse's semantic model, which resolves names through scopes, imports, packages, instance ports and parameters and class members instead of by spelling, and tells apart same-named symbols (a local shadowing a port, one signal name in two modules). It is off by default; turn it on with `semanticNavigation: true`. Where the model has no answer for a request (an `import` line, a name it cannot resolve) the lexical lookup answers it. The first request after an edit rebuilds the index of the whole workspace (about 11 ms on the benchmark workspace). Rename follows the model too when it resolves the name: it renames the references the model resolved, the member selects of that name it could not resolve and, for a function or task argument, the sites that name it in a call. It stays lexical, with the same filtering as find-references, when any indexed file in the workspace does not parse, when the name is written in a `with` clause (LRM 18.7), or when the model has no answer.
 
 Each filelist entry may itself point at other filelists (nested, resolved recursively) or at source files directly. If no `.sigils.yaml` is found above the files you open, `sigils` still runs. It just has nothing indexed beyond whatever's currently open in the editor.
 
 ## Limitations
 
-- svparse v2 is pre-release; its known limits apply: one `` `default_nettype`` per design, `defparam` paths with indices, and type parameters are not substituted in types
-- Class, constraint, covergroup, assertion and clocking-block bodies are parsed but not yet looked into by the undeclared-name check
+- svparse v2 is pre-release; its known limits apply: `defparam` paths with indices are not followed, and the undeclared-name check does not look into primitives (UDPs) or checkers
 - Diagnostics are push-only (no LSP 3.17 pull)
 - POSIX paths only: `file://` URIs with a Windows drive letter aren't converted to native paths, so Windows isn't supported
 

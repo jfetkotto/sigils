@@ -857,7 +857,7 @@ func TestHoverInfoResolvesFileScopeDeclarationWithNoEnclosingContainer(t *testin
 	// enclosing module/package -- innermostContaining never finds a
 	// container to walk from, so this only resolves via the direct
 	// self-reference check (lookupSelfRefLocked), not the scope-chain
-	// walk. Regression guard: this used to return no match at all.
+	// walk. Regression guard: it must find a match.
 	ix := NewIndex()
 	ix.SetFile("file:///defs.svh", "typedef logic [7:0] bus_t;\n")
 
@@ -1492,9 +1492,9 @@ func mustWorkspaceSymbols(ix *Index, query string) []SymbolLocation {
 
 // A package body split across a .sv that opens the package and one or
 // more .svh headers is an ordinary layout, and the members that arrive
-// through the `include used to be invisible to package-member lookup:
+// through the `include must be visible to package-member lookup:
 // walkDecls has to drop their cross-file Parent link, so childRefsLocked
-// never saw them as children of the package. These exercise both
+// does not see them as children of the package. These exercise both
 // directions of the membership the memberLink side channel restores.
 
 // pkgWithHeaderIndex builds the canonical split-package workspace:
@@ -1686,10 +1686,10 @@ func TestQualifiedLookupSurvivesAStandaloneRescanOfTheHeader(t *testing.T) {
 }
 
 func TestScopedOccurrencesOnAnIncludedPackageMemberStaysUnrestricted(t *testing.T) {
-	// Resolution now succeeds where it used to fail, but the declaration
-	// still carries Parent -1 in its own bucket, so containerScopeLocked
-	// still declines to restrict and rename keeps returning the
-	// workspace-wide occurrence list it always did.
+	// Resolution succeeds through the memberLink, but the declaration
+	// carries Parent -1 in its own bucket, so containerScopeLocked
+	// declines to restrict and rename returns the workspace-wide
+	// occurrence list.
 	ix := pkgWithHeaderIndex()
 	// Occurrence data for a file only ever comes from its own direct
 	// SetFile call, which the server issues for every include-discovered
@@ -1721,9 +1721,9 @@ func TestFindDefinitionResolvesFileScopeTypedefFromInsideAModule(t *testing.T) {
 }
 
 // An import statement lands in the bucket of the file it's written in,
-// exactly like a declaration, so one written in a header used to be
-// invisible to the file that `include d it -- even though after
-// preprocessing it's just an import sitting in the includer.
+// exactly like a declaration, so one written in a header must be made
+// visible to the file that `include s it -- after preprocessing it's just an
+// import sitting in the includer.
 
 const commonPkgSrc = "package common_pkg;\n  typedef logic [7:0] t_common;\n  typedef logic t_other;\nendpackage\n"
 
@@ -2037,9 +2037,9 @@ func TestScopedOccurrencesForStructFieldDeclinesWhenReceiverIsNotAStruct(t *test
 	}
 }
 
-// Deleting an `include line must retract what that header contributed. It
-// used to keep both its declarations and its diagnostics indefinitely, and
-// stay out of touchedURIs so the server never republished to clear them.
+// Deleting an `include line must retract what that header contributed: its
+// declarations and its diagnostics, and the header must be in touchedURIs so
+// the server republishes to clear them.
 func TestSetFileRetractsAnIncludeThatIsNoLongerThere(t *testing.T) {
 	ix := NewIndex()
 	ix.SetIncludeResolverFactory(func() IncludeResolver {
@@ -2211,7 +2211,7 @@ func TestDoubleWildcardImportResolvesToOneLocation(t *testing.T) {
 }
 
 // preferGloballyLocked's filter is name + Kind + Prototype with no scope,
-// so an unrelated class's same-named method used to be offered alongside
+// so it must not offer an unrelated class's same-named method alongside
 // (or instead of) the right one. UVM code defines build_phase in hundreds
 // of classes.
 func TestPrototypePreferenceDoesNotReachIntoAnUnrelatedClass(t *testing.T) {

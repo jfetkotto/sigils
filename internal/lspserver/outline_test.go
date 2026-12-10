@@ -152,8 +152,8 @@ func TestSymbolKindForNewDeclarationKinds(t *testing.T) {
 }
 
 // wideModuleDecls builds one module containing n leaf ports -- the shape a
-// real chip-scale module has, and the one the tree build used to be
-// quadratic in.
+// real chip-scale module has, and the one a naive tree build is quadratic
+// in.
 func wideModuleDecls(n int) []sv.Declaration {
 	decls := make([]sv.Declaration, 0, n+1)
 	decls = append(decls, sv.Declaration{

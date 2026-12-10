@@ -305,13 +305,10 @@ endmodule
 }
 
 func TestScanDeclarationsPackageImportDoesNotMarkNextFunctionAsPrototype(t *testing.T) {
-	// Unlike this package's prior tokenizer, svparse's prototype detection
-	// is purely structural (a function/task's own grammar -- extern/
-	// virtual/pure-virtual/DPI-import -- not "what token preceded it"), so
-	// the bug class this test originally guarded against (a preceding
-	// "import" leaking across its ";") can't recur by construction. Kept
-	// as a behavioral pin, not a regression guard for that specific bug
-	// anymore.
+	// svparse's prototype detection is purely structural (a function/task's
+	// own grammar -- extern/virtual/pure-virtual/DPI-import -- not "what
+	// token preceded it"), so a preceding "import" cannot leak across its
+	// ";" and mark the next function a prototype. A behavioral pin.
 	src := `import my_pkg::*;
 function automatic void foo();
   return;
@@ -661,14 +658,11 @@ func TestScanDeclarationsTypedefEnumStopsComputingAfterNonLiteralValue(t *testin
 }
 
 func TestScanDeclarationsStandaloneEnumNoTypedefIsNotRecognized(t *testing.T) {
-	// svparse's parser only reaches struct/union/enum grammar through a
-	// typedef (see svparse/parser/typedef.go's own doc comment) --
-	// declaring a variable of an anonymous, non-typedef'd enum type
-	// directly is legal SV but out of scope there. This package's prior
-	// tokenizer did support it (a bare "enum" keyword was its own special
-	// case), so this is a real, deliberate capability difference -- pinned
-	// here as "recovers cleanly and finds what comes after", not "still
-	// extracts the members", which is no longer true.
+	// Scan indexes enum members only from a typedef: the members of an
+	// anonymous enum written directly as a variable's type (ast.Type.Inline)
+	// are not Declarations. Here the declarator is also malformed ("var" is a
+	// keyword, not a name). Pinned as "recovers cleanly and finds what comes
+	// after", with no enum members extracted.
 	src := "enum {A, B, C} var;\nmodule top; endmodule\n"
 	decls := ScanDeclarations("test.sv", src)
 
@@ -800,10 +794,9 @@ func TestScanDeclarationsTracksParameters(t *testing.T) {
 
 func TestScanDeclarationsTracksPortsAsIndependentDeclarations(t *testing.T) {
 	// Beyond the container's own Ports field (used for named-port-
-	// connection completion), each port is now also its own leaf
+	// connection completion), each port is also its own leaf
 	// KindPort Declaration, parented to the container -- so referencing a
-	// port by name from inside the module body resolves for the first
-	// time.
+	// port by name from inside the module body resolves.
 	src := "module leaf(input logic clk);\nendmodule\n"
 	decls := ScanDeclarations("test.sv", src)
 
@@ -972,8 +965,8 @@ func TestScanAttributesDiagnosticsToTheirOwnIncludedFile(t *testing.T) {
 // modport declarations, gate primitives, `defparam`, randcase inside a
 // procedural block, dangling else, covergroup/property/sequence/
 // clocking/specify/checker blocks, and “ token-paste/`" stringify in
-// macro bodies) that all used to produce parser/preprocessor errors on
-// perfectly valid SystemVerilog -- errors sigils would have published as
+// macro bodies) that a parser or preprocessor can easily reject although
+// they are perfectly valid SystemVerilog -- errors sigils would publish as
 // red-squiggle diagnostics on real, unmodified source. Each case here
 // must scan clean (zero diagnostics).
 func TestScanConstructsPreviouslyReportedSpuriousDiagnostics(t *testing.T) {
@@ -1276,8 +1269,8 @@ func TestOccurrencesRecordNoReceiverForNamedPortConnection(t *testing.T) {
 	}
 }
 
-// svparse v0.1.6 bounded its skip helpers: an unclosed "begin" used to pin
-// the block depth above zero, so the statement skip ran to end of file and
+// svparse bounds its skip helpers: an unclosed "begin" pins the block depth
+// above zero, and an unbounded statement skip would run to end of file so
 // every later declaration vanished from the index. Pinned here because the
 // symptom is entirely downstream -- the user sees modules missing from
 // goto-definition and workspace symbols, in files they never edited.
@@ -1295,8 +1288,8 @@ func TestScanKeepsDeclarationsAfterAnUnclosedBegin(t *testing.T) {
 	}
 }
 
-// A parameterized class type declaration used to be misparsed as a module
-// instantiation, so the variable had no Declaration at all.
+// A variable of a parameterized class type must not be misparsed as a module
+// instantiation, which would leave the variable with no Declaration at all.
 func TestScanRecordsParameterizedClassTypedVariable(t *testing.T) {
 	decls := ScanDeclarations("file:///a.sv", "module top;\n  my_class #(8) obj;\nendmodule\n")
 

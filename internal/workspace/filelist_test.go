@@ -63,8 +63,8 @@ func TestFilelistDiscovererExpandsNestedFilelist(t *testing.T) {
 
 func TestFilelistDiscovererStripsTrailingComment(t *testing.T) {
 	// A per-entry trailing "// comment" (a common VCS-style filelist
-	// convention) must not glue onto the path -- previously it did,
-	// EvalSymlinks failed, and the file was silently dropped from the
+	// convention) must not glue onto the path -- if it did, EvalSymlinks
+	// would fail and the file would be silently dropped from the
 	// workspace view (a log warning only).
 	root := t.TempDir()
 	abc := filepath.Join(root, "abc")
@@ -459,8 +459,8 @@ func TestFilelistDiscovererStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-// A line past bufio's default 64 KiB token limit used to end the scan,
-// dropping every entry after it.
+// A line past bufio's default 64 KiB token limit must not end the scan and
+// drop every entry after it.
 func TestFilelistDiscovererReadsPastAVeryLongLine(t *testing.T) {
 	root := t.TempDir()
 	long := "+define+" + strings.Repeat("X", 200<<10)
