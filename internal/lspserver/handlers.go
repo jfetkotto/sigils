@@ -154,6 +154,9 @@ func (s *Server) Shutdown(_ *glsp.Context) error {
 	if s.macroTimer != nil {
 		s.macroTimer.Stop()
 	}
+	for _, t := range s.includerTimers {
+		t.Stop()
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -211,7 +214,7 @@ func (s *Server) TextDocumentDidChange(_ *glsp.Context, params *protocol.DidChan
 	}
 	if isFileURI(string(params.TextDocument.URI)) {
 		s.publishDiagnostics(s.index.SetFile(string(params.TextDocument.URI), text))
-		s.rescanIncluder(string(params.TextDocument.URI))
+		s.scheduleIncluder(string(params.TextDocument.URI))
 	}
 	return nil
 }
@@ -245,43 +248,6 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 	s.publishDiagnostics(s.index.SetFile(string(uri), string(data)))
 	s.rescanIncluder(string(uri))
 	return nil
-}
-
-// rescanIncluder scans again the file of the unit that includes uri, if uri
-// is such a header, after uri's own buffer changed (opened, edited or closed).
-// The header's diagnostics come only from that scan, which reads the header
-// where it is written (see sv.Index.SetFile), and the include resolver reads
-// the header's open buffer, so they follow each keystroke. It is one file, the
-// earliest includer, not every dependent: those catch up on save
-// (cascadeReindexDependents).
-func (s *Server) rescanIncluder(uri string) {
-	includer, ok := s.index.UnitIncluder(uri)
-	if !ok {
-		return
-	}
-	if s.scanOpenBuffer(includer) {
-		return
-	}
-	path, err := uriToPath(includer)
-	if err != nil {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		s.log.Warningf("could not reread %s, which includes %s: %s", path, uri, err)
-		return
-	}
-	s.publishDiagnostics(s.index.SetFile(includer, string(data)))
-}
-
-// openText is the text of the open editor buffer for the file at path, for
-// the include resolver.
-func (s *Server) openText(path string) (string, bool) {
-	doc, ok := s.docs.Get(document.URI(pathToURI(path)))
-	if !ok {
-		return "", false
-	}
-	return doc.Text, true
 }
 
 // TextDocumentDefinition resolves the identifier under the cursor against

@@ -134,7 +134,8 @@ func TestIncludedHeaderKeepsItsIncludersMacros(t *testing.T) {
 
 // A header of case items, which only parses inside its includer, shows no
 // errors of its own scan; an edit to its open buffer is checked through its
-// includer, live, and closing it goes back to the text on disk.
+// includer once the edits pause, a burst of them costing one rescan, and
+// closing it goes back to the text on disk at once.
 func TestIncludedHeaderEditsAreCheckedInPlace(t *testing.T) {
 	root := t.TempDir()
 	items := "2'd0: y = 1'b0;\ndefault: y = 1'b1;\n"
@@ -150,9 +151,25 @@ func TestIncludedHeaderEditsAreCheckedInPlace(t *testing.T) {
 	cfg := workspace.Config{Filelists: []string{"top.f"}}
 	s := newTestServer()
 	s.cfg = cfg
+	rescans := make(chan struct{}, 10)
+	s.includerDebounce = 20 * time.Millisecond
+	s.includerDone = func() { rescans <- struct{}{} }
 	d := workspace.NewFilelistDiscoverer(workspace.Root{Path: root}, cfg, func(string) {})
 	s.rebuildIndex(context.Background(), d, nil)
 	header := pathToURI(filepath.Join(root, "items.svh"))
+	settle := func(when string) {
+		t.Helper()
+		select {
+		case <-rescans:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: the includer was not scanned again", when)
+		}
+		select {
+		case <-rescans:
+			t.Errorf("%s: the includer was scanned more than once", when)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 	check := func(when string, wantErr bool) {
 		t.Helper()
 		if got := s.index.Diagnostics(header); (len(got) > 0) != wantErr {
@@ -176,11 +193,15 @@ func TestIncludedHeaderEditsAreCheckedInPlace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	change(2, "2'd0: y = ;\ndefault: y = 1'b1;\n")
+	change(2, items+"// typing\n")
+	change(3, "2'd0: y =\n")
+	change(4, "2'd0: y = ;\ndefault: y = 1'b1;\n")
+	settle("broken")
 	check("broken", true)
-	change(3, items)
+	change(5, items)
+	settle("fixed")
 	check("fixed", false)
-	change(4, "2'd0: y = ;\n")
+	change(6, "2'd0: y = ;\n")
 	if err := s.TextDocumentDidClose(nil, &protocol.DidCloseTextDocumentParams{
 		TextDocument: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(header)},
 	}); err != nil {
