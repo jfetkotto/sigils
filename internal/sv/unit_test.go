@@ -271,3 +271,28 @@ func TestUnitUndefineAll(t *testing.T) {
 	w.edit("clear.sv", "`undefineall\n")
 	w.check(t, "use.sv", "X pa")
 }
+
+// A header that only a file of the unit includes, and that uses macros the
+// includer defined first, is scanned on its own from what the includer leaves
+// (as the server does for every header it finds through `include), not from
+// nothing: it must not report the macros as unknown. Covers a header reached
+// through another header, and one with an include guard.
+func TestUnitHeaderScannedOnItsOwn(t *testing.T) {
+	defs := "`ifndef DEFS_SVH\n`define DEFS_SVH\n`define DECL(n) localparam int n = 8;\n`endif\n"
+	body := "`ifndef BODY_SVH\n`define BODY_SVH\n`DECL(WIDTH)\nlocalparam int DEPTH = `DECL_W;\n`include \"inner.svh\"\n`endif\n"
+	inner := "`DECL(INNER)\n"
+	pkg := "`include \"defs.svh\"\n`define DECL_W 4\npackage pa;\n  `include \"body.svh\"\nendpackage\n"
+	w := newUnitWorkspace([]string{"pkg.sv"}, texts(
+		"defs.svh", defs, "body.svh", body, "inner.svh", inner, "pkg.sv", pkg,
+	))
+	for _, h := range []string{"defs.svh", "body.svh", "inner.svh"} {
+		w.ix.SetFile("file:///"+h, w.texts["file:///"+h])
+	}
+	for _, f := range []string{"pkg.sv", "body.svh", "inner.svh"} {
+		if d := w.ix.Diagnostics("file:///" + f); len(d) != 0 {
+			t.Errorf("%s: %+v", f, d)
+		}
+	}
+	w.check(t, "body.svh", "DEPTH WIDTH")
+	w.check(t, "inner.svh", "INNER")
+}

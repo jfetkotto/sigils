@@ -560,17 +560,20 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	var res ScanResult
 	for {
 		ix.mu.RLock()
-		start, inUnit := ix.unitStartLocked(uri)
+		start, header, inUnit := ix.unitStartLocked(uri)
 		ix.mu.RUnlock()
 		if inUnit && !scoped {
 			opts.Macros, opts.RecordReferences = start, true
+			if header {
+				opts.Macros = start.WithoutFile(uri)
+			}
 		}
 		if factory != nil {
 			resolver = factory()
 		}
 		res = scan(uri, text, resolver, opts)
 		ix.mu.RLock()
-		now, _ := ix.unitStartLocked(uri)
+		now, _, _ := ix.unitStartLocked(uri)
 		ix.mu.RUnlock()
 		if !inUnit || now == start {
 			break // else a propagation moved the start while this scan ran

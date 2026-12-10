@@ -178,15 +178,38 @@ func (ix *Index) OnStaleMacros(f func()) {
 }
 
 // unitStart is what SetFile scans uri from, and whether it is in the unit.
-func (ix *Index) unitStartLocked(uri string) (*preprocessor.Macros, bool) {
+//
+// A header that is not listed in the unit but that a file of the unit
+// includes is scanned from what its includer leaves, less the header's own
+// definitions (so its include guard does not empty it). Its text is read
+// where the includer's macros hold, often inside a package that first
+// includes the header defining them, and scanned from nothing it would
+// report every such macro as unknown, over the right diagnostics its
+// includer's scan gave it. What the includer leaves is a stand-in for what
+// held at the `include line; the lowest includer in the unit is used, so
+// the choice does not depend on scan order.
+//
+// For such a header, base is the includer's end and header is set: the
+// caller takes the header's own definitions out with WithoutFile. base itself
+// is returned so the caller can tell, by identity, whether it moved during a
+// scan; WithoutFile makes a new set each time.
+func (ix *Index) unitStartLocked(uri string) (base *preprocessor.Macros, header, inUnit bool) {
 	if ix.unit == nil {
-		return nil, false
+		return nil, false, false
 	}
-	f, ok := ix.unit.state[uri]
-	if !ok {
-		return nil, false
+	if f, ok := ix.unit.state[uri]; ok {
+		return f.start, false, true
 	}
-	return f.start, true
+	var includer *unitFile
+	for by := range ix.dependedOnBy[uri] {
+		if f, ok := ix.unit.state[by]; ok && (includer == nil || f.index < includer.index) {
+			includer = f
+		}
+	}
+	if includer == nil {
+		return nil, false, false
+	}
+	return includer.end, true, true
 }
 
 // leaveLocked records what a scan of uri, a file of the unit, did, and reports

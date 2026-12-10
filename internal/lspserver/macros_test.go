@@ -101,3 +101,33 @@ func TestGuardedHeaderListedAfterItsIncluder(t *testing.T) {
 		t.Errorf("h.svh declares %v", got)
 	}
 }
+
+// A header found only through `include, whose text uses macros its includer
+// defined first, gets its own scan after the includer's
+// (scanIncludeDiscoveredFiles). That scan must start from the includer's
+// macros, or it replaces the header's diagnostics with unknown-macro errors.
+func TestIncludedHeaderKeepsItsIncludersMacros(t *testing.T) {
+	root := t.TempDir()
+	for name, text := range map[string]string{
+		"top.f":    "+incdir+.\npkg.sv\n",
+		"defs.svh": "`define DECL(n) localparam int n = 8;\n",
+		"body.svh": "`DECL(WIDTH)\n",
+		"pkg.sv":   "`include \"defs.svh\"\npackage pa;\n  `include \"body.svh\"\nendpackage\n",
+	} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := workspace.Config{Filelists: []string{"top.f"}}
+	s := newTestServer()
+	s.cfg = cfg
+	d := workspace.NewFilelistDiscoverer(workspace.Root{Path: root}, cfg, func(string) {})
+	s.rebuildIndex(context.Background(), d, nil)
+	body := pathToURI(filepath.Join(root, "body.svh"))
+	if diags := s.index.Diagnostics(body); len(diags) != 0 {
+		t.Errorf("body.svh: %+v", diags)
+	}
+	if got := declared(s, body); !slices.Equal(got, []string{"WIDTH"}) {
+		t.Errorf("body.svh declares %v", got)
+	}
+}
