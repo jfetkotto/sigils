@@ -44,3 +44,28 @@ func TestSameDiagnosticsComparesRelated(t *testing.T) {
 		t.Error("nil and empty compared different")
 	}
 }
+
+// Through the whole pass: a lint finding in a macro body is published where
+// the macro is used, pointing at the `define.
+func TestMacroFindingIsShownAtItsUse(t *testing.T) {
+	h := newSemanticHarness(t)
+	h.s.sem.SetLint(h.s.lintConfig(h.s.cfg))
+	const uri = "file:///m.sv"
+	h.set(t, uri, "`define SPARE logic spare;\nmodule m(input a, output b);\n  `SPARE\n  assign b = a;\nendmodule\n")
+	var found bool
+	for _, d := range h.diagnostics(uri) {
+		if d.Code == nil || d.Code.Value != "unused-signal" {
+			continue
+		}
+		found = true
+		if d.Range.Start.Line != 2 || d.Range.Start.Character != 2 {
+			t.Errorf("at %+v, want the use on line 3", d.Range)
+		}
+		if len(d.RelatedInformation) != 1 || d.RelatedInformation[0].Location.URI != uri || d.RelatedInformation[0].Location.Range.Start.Line != 0 {
+			t.Errorf("related %+v, want the `define on line 1", d.RelatedInformation)
+		}
+	}
+	if !found {
+		t.Fatalf("no unused-signal finding: %+v", h.diagnostics(uri))
+	}
+}
