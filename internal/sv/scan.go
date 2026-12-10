@@ -138,9 +138,9 @@ const (
 // a separate per-kind struct reached through ext and read through the
 // accessor methods below, which return the zero value for any other kind.
 // The bulk of a real workspace's declarations are ports and variables,
-// which have no such data at all, and every declaration used to carry
-// room for all of it: 352 bytes each, copied in every loop over a file's
-// declarations.
+// which have no such data at all; keeping it inline would give every
+// declaration room for all of it (352 bytes each), copied in every loop over a
+// file's declarations.
 type Declaration struct {
 	Kind Kind
 	// Prototype is true for a function/task declared with no body ("extern
@@ -1097,7 +1097,7 @@ func specialisedClassAt(toks []svtoken.Token, rparen int) string {
 }
 
 // isIdentChar defers to svparse/token rather than defining a rule of its
-// own. It used to use unicode.IsLetter/IsDigit, a looser approximation than
+// own. unicode.IsLetter/IsDigit would be a looser approximation than
 // the ASCII-only production svparse's lexer actually implements (LRM Annex
 // A: [a-zA-Z_][a-zA-Z0-9_$]*), and the two disagreeing is not a cosmetic
 // difference: it decides what word the cursor sits on, and

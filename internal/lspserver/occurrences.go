@@ -38,7 +38,7 @@ import (
 // A struct/union field access ("st_bundle.ckSideband") is checked next, via
 // sv.Index.ScopedOccurrencesForStructField -- the receiver-type resolution
 // hover (structFieldHover) and completion (structMemberCompletionItems)
-// already do, now on the references/rename side too. Without it a field name
+// also use, here on the references/rename side. Without it a field name
 // resolves to no declaration at all, and sv.Index.ScopedOccurrences falls
 // back to its unscoped, name-wide list: every identically-spelled identifier
 // in the workspace, including unrelated modules' ports and the named-port

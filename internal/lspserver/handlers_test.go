@@ -1445,8 +1445,8 @@ func TestFileDocumentsAreStillIndexed(t *testing.T) {
 
 // glsp gates only non-initialize methods before initialization, so a
 // client that re-handshakes lands in Initialize twice. The first indexing
-// pass and its fsnotify watcher used to leak for the life of the process,
-// because Shutdown can only ever cancel the newest.
+// pass and its fsnotify watcher must be cancelled there, or they leak for the
+// life of the process, because Shutdown can only ever cancel the newest.
 func TestSecondInitializeCancelsTheFirstIndexingPass(t *testing.T) {
 	root := t.TempDir()
 	s := newTestServer()

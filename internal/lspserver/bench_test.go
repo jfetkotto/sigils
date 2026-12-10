@@ -180,9 +180,9 @@ func BenchmarkWorkspaceSymbolsQuery(b *testing.B) {
 }
 
 // Cursor on "begin". A keyword never resolves to a declaration, and
-// occurrences deliberately record keyword tokens, so this used to fall
-// into the unscoped fallback and flatten every "begin" in the workspace
-// before discarding all but the current file's.
+// occurrences deliberately record keyword tokens; the unscoped fallback
+// would flatten every "begin" in the workspace before discarding all but the
+// current file's.
 func BenchmarkDocumentHighlightKeyword(b *testing.B) {
 	s, probe := benchWorkspace(b)
 	params := &protocol.DocumentHighlightParams{

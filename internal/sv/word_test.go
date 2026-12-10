@@ -208,8 +208,8 @@ func TestLineSliceClampsEnd(t *testing.T) {
 
 // lineAt is reached only through the exported helpers, so its boundary
 // behaviour is pinned through WordAt: which line indices exist for a given
-// text is exactly what strings.Split used to decide, and the hand-rolled
-// scan that replaced it must agree -- notably that a trailing newline
+// text must be exactly what strings.Split would decide, and the hand-rolled
+// scan must agree -- notably that a trailing newline
 // yields one more (empty) line, and that an out-of-range line is not found.
 func TestWordAtLineBoundaries(t *testing.T) {
 	cases := []struct {

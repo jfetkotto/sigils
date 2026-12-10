@@ -350,7 +350,7 @@ func (s *Server) resolveWordAt(
 // The caller resolves receiver once and hands it to every lookup here,
 // rather than each lookup resolving it again: a receiver that turns out not
 // to be a struct (an interface instance, or a hierarchical reference
-// matching nothing) used to be resolved once per candidate kind. Scope
+// matching nothing) would otherwise be resolved once per candidate kind. Scope
 // resolution for it uses the original cursor position, not receiver's own
 // column, the same as every other lookup from this position.
 func (s *Server) memberLocation(recv *sv.Declaration, word string) (sv.Location, bool) {
@@ -367,12 +367,12 @@ func (s *Server) memberLocation(recv *sv.Declaration, word string) (sv.Location,
 // declaration inside its struct/union typedef, mirroring structFieldHover
 // on the query side.
 //
-// Without it, goto-definition was the last cursor handler still resolving
-// a field access by plain name: hover (structFieldHover) and
-// references/rename/highlight (ScopedOccurrencesForStructField) both go
-// through the receiver's type, so on "link.addr" where some unrelated
-// module also declares a port "addr", hover was right and F12 jumped into
-// the unrelated module -- silently wrong rather than simply empty.
+// Like hover (structFieldHover) and references/rename/highlight
+// (ScopedOccurrencesForStructField), goto-definition goes through the
+// receiver's type rather than resolving a field access by plain name: on
+// "link.addr" where some unrelated module also declares a port "addr", a
+// plain-name lookup would jump into the unrelated module -- silently wrong
+// rather than simply empty.
 func (s *Server) structFieldLocation(recv *sv.Declaration, word string) (sv.Location, bool) {
 	if recv.TypeName == "" {
 		return sv.Location{}, false
@@ -619,7 +619,7 @@ func (s *Server) portCompletionItems(text string, line, character int, ports []s
 // nor an interface) -- the caller falls back to general symbol completion
 // in that case, not an empty result, since a bare "." after something
 // else entirely (a plain "logic" variable, an unresolved name) is still a
-// valid, if unscoped, completion request, same as before this existed.
+// valid, if unscoped, completion request.
 func (s *Server) structMemberCompletionItems(text, uri string, line, character int) ([]protocol.CompletionItem, bool) {
 	prefixStart, hasDot := sv.CompletionEditRange(text, line, character)
 	if !hasDot {

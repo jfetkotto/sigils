@@ -223,9 +223,9 @@ type Index struct {
 	dependsOn map[string][]string
 
 	// dependedOnBy is dependsOn inverted: which files `include each URI.
-	// Dependents used to answer that by scanning the whole graph, and the
+	// Without it Dependents would have to scan the whole graph, and the
 	// watcher calls it once per changed file, so saving one widely
-	// included header walked every file's (already transitive, so long)
+	// included header would walk every file's (transitive, so long)
 	// dependency slice.
 	dependedOnBy map[string]map[string]bool
 
@@ -247,8 +247,8 @@ type Index struct {
 	// are consulted only for find-references/rename scoping, never by name
 	// lookup, completion or hover (a connection doesn't declare a name).
 	//
-	// connectionOccurrencesLocked used to iterate every named connection in
-	// the workspace, and it runs from
+	// Without them connectionOccurrencesLocked would iterate every named
+	// connection in the workspace, and it runs from
 	// ScopedOccurrences whenever the resolved declaration is a port or
 	// parameter -- so on essentially every documentHighlight inside a
 	// module body. A design with 5,000 instantiations averaging 20 named
@@ -1203,9 +1203,9 @@ func appendUniqueRefs(out []declRef, refs ...declRef) []declRef {
 // firstDeclLocked returns the deterministically-first declaration named
 // name that keep accepts -- lowest (URI, line, character), not whichever
 // the scan happened to index first. Shared by every "look this name up and
-// take one" accessor (Ports, Params, Typedef, structTypedefLocked), which
-// each used to stop at byName's first match and so answered differently
-// depending on the order files were indexed in. See primaryRefLocked.
+// take one" accessor (Ports, Params, Typedef, structTypedefLocked), so none of
+// them stops at byName's first match and answers differently depending on
+// the order files were indexed in. See primaryRefLocked.
 func (ix *Index) firstDeclLocked(name string, keep func(*Declaration) bool) (declRef, *Declaration, bool) {
 	var matches []declRef
 	for _, r := range ix.byName[name] {
@@ -1372,9 +1372,9 @@ func (ix *Index) importVisibleAtLocked(imp importDecl, ancestors map[int]bool) b
 //
 // Computed once per request rather than per import: the container search
 // and the chain walk are the same for every import statement in the file,
-// and importVisibleAtLocked used to redo both for each one. A UVM-style
-// file with 30 imports did that work 30 times over for one identical
-// answer.
+// and redoing both for each one in importVisibleAtLocked would make a
+// UVM-style file with 30 imports do that work 30 times over for one
+// identical answer.
 func (ix *Index) ancestorScopesLocked(uri string, line, character int) map[int]bool {
 	f := ix.fileLocked(uri)
 	out := make(map[int]bool)

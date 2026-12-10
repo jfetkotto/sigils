@@ -75,9 +75,9 @@ func TestInstantiationContextAtRequiresTwoIdentifiersBeforeParen(t *testing.T) {
 }
 
 func TestInstantiationContextAtParameterOverrides(t *testing.T) {
-	// "my_mod #(.W(4)) u0 (" -- the dominant shape in real RTL. Previously
-	// the closing ')' of the override list sat where the module-type
-	// identifier was expected, so this returned ok=false entirely.
+	// "my_mod #(.W(4)) u0 (" -- the dominant shape in real RTL. The closing
+	// ')' of the override list sits where a naive scan expects the
+	// module-type identifier, which must not make this return ok=false.
 	text := "module top;\n  my_mod #(.W(4)) u0 (\n  );\nendmodule\n"
 	name, connected, ok := InstantiationContextAt(text, 2, 2)
 	if !ok || name != "my_mod" {

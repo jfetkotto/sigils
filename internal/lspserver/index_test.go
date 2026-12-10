@@ -275,8 +275,8 @@ func TestBuildIndexWiresIncludeDirsFromFilelistProvider(t *testing.T) {
 	// path alone), defs.svh here lives under a separate incdir -- the only
 	// way this resolves is if buildIndex wires the resolver from
 	// IncludeDirs() *after* Files() has populated it, not before. This is
-	// the regression guard for that exact ordering bug (caught originally
-	// by the slower end-to-end test against a real FilelistDiscoverer).
+	// the regression guard for that ordering (also covered by the slower
+	// end-to-end test against a real FilelistDiscoverer).
 	dir := t.TempDir()
 	topPath := filepath.Join(dir, "top.sv")
 	incDir := filepath.Join(dir, "common")

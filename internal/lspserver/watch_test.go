@@ -405,10 +405,10 @@ func waitForWatch(t *testing.T, done <-chan bool) {
 	}
 }
 
-// Remove and Rename used to be filtered out of the event loop entirely, so
-// the only path that dropped an index entry was a filelist change. A
-// branch switch that deletes a source file usually leaves the filelist
-// alone, and the file's declarations stayed resolvable indefinitely.
+// Remove and Rename events must reach the event loop: otherwise the only
+// path that drops an index entry is a filelist change, and a branch switch
+// that deletes a source file (usually leaving the filelist alone) would leave
+// the file's declarations resolvable indefinitely.
 func TestWatchFilesDropsARemovedSourceFile(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "leaf.sv")
