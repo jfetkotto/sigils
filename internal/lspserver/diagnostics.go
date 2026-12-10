@@ -89,14 +89,39 @@ func (s *Server) publish(uris []string) {
 	}
 }
 
-// shownDiagnostic is a diagnostic as the client sees it. It is comparable,
-// which is what lets diagnosticsChanged tell a repeat from a change.
+// shownDiagnostic is a diagnostic as the client sees it. sameDiagnostics
+// compares two lists of them, which is what lets diagnosticsChanged tell a
+// repeat from a change.
 type shownDiagnostic struct {
 	Line, Character       int
 	EndLine, EndCharacter int
 	Severity              protocol.DiagnosticSeverity
 	Code                  string
 	Message               string
+	// Related are other places that explain it: for a finding in the body
+	// of a macro, which svparse reports where the macro is used, the place
+	// in each `define it was expanded from.
+	Related []shownRelated
+}
+
+// shownRelated is one place of a diagnostic's related information.
+type shownRelated struct {
+	URI                   string
+	Line, Character       int
+	EndLine, EndCharacter int
+	Message               string
+}
+
+func (d shownDiagnostic) equal(o shownDiagnostic) bool {
+	return d.Line == o.Line && d.Character == o.Character && d.EndLine == o.EndLine &&
+		d.EndCharacter == o.EndCharacter && d.Severity == o.Severity && d.Code == o.Code &&
+		d.Message == o.Message && slices.Equal(d.Related, o.Related)
+}
+
+// sameDiagnostics reports whether two lists hold the same diagnostics in the
+// same order.
+func sameDiagnostics(a, b []shownDiagnostic) bool {
+	return slices.EqualFunc(a, b, shownDiagnostic.equal)
 }
 
 // syntaxDiagnostics wraps the index's preprocessing and parsing errors.
@@ -131,6 +156,15 @@ func diagnosticsToProtocol(diags []shownDiagnostic) []protocol.Diagnostic {
 			code := protocol.IntegerOrString{Value: d.Code}
 			out[i].Code = &code
 		}
+		for _, r := range d.Related {
+			out[i].RelatedInformation = append(out[i].RelatedInformation, protocol.DiagnosticRelatedInformation{
+				Location: protocol.Location{
+					URI:   r.URI,
+					Range: protocol.Range{Start: position(r.Line, r.Character), End: position(r.EndLine, r.EndCharacter)},
+				},
+				Message: r.Message,
+			})
+		}
 	}
 	return out
 }
@@ -157,7 +191,7 @@ func diagnosticsToProtocol(diags []shownDiagnostic) []protocol.Diagnostic {
 func (s *Server) diagnosticsChanged(uri string, diags []shownDiagnostic) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if slices.Equal(s.published[uri], diags) { // a missing entry reads as nil, i.e. empty
+	if sameDiagnostics(s.published[uri], diags) { // a missing entry reads as nil, i.e. empty
 		return false
 	}
 	if len(diags) == 0 {
