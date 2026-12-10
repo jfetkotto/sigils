@@ -45,7 +45,7 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 		s.includes.Invalidate()
-		s.index.SetIncludeResolverFactory(newIncludeResolverFactory(fp.IncludeDirs(), s.includes))
+		s.index.SetIncludeResolverFactory(newBufferedIncludeResolverFactory(fp.IncludeDirs(), s.includes, s.openText))
 		s.index.SetInitialMacros(fp.Defines())
 	} else {
 		s.index.SetIncludeResolverFactory(nil)
@@ -62,7 +62,7 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 			references++
 			s.index.SetFileScope(pathToURI(file.LogicalPath), sv.FileScope{
 				Macros:         file.Defines,
-				IncludeFactory: newIncludeResolverFactory(file.IncludeDirs, s.includes),
+				IncludeFactory: newBufferedIncludeResolverFactory(file.IncludeDirs, s.includes, s.openText),
 				Reference:      true,
 			})
 		}

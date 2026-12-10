@@ -200,16 +200,43 @@ func (ix *Index) unitStartLocked(uri string) (base *preprocessor.Macros, header,
 	if f, ok := ix.unit.state[uri]; ok {
 		return f.start, false, true
 	}
+	includer := ix.unitIncluderLocked(uri)
+	if includer == nil {
+		return nil, false, false
+	}
+	return includer.end, true, true
+}
+
+// unitIncluderLocked is the earliest file of the unit that includes uri, a
+// file not itself in the unit, or nil if none does.
+func (ix *Index) unitIncluderLocked(uri string) *unitFile {
+	if ix.unit == nil {
+		return nil
+	}
+	if _, ok := ix.unit.state[uri]; ok {
+		return nil
+	}
 	var includer *unitFile
 	for by := range ix.dependedOnBy[uri] {
 		if f, ok := ix.unit.state[by]; ok && (includer == nil || f.index < includer.index) {
 			includer = f
 		}
 	}
-	if includer == nil {
-		return nil, false, false
+	return includer
+}
+
+// UnitIncluder is the earliest file of the unit that includes uri, a header
+// not itself in the unit: the file whose scan reads the header's text in
+// place, and so gives it its diagnostics. An edit to the header is shown by
+// scanning this file again.
+func (ix *Index) UnitIncluder(uri string) (string, bool) {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	f := ix.unitIncluderLocked(uri)
+	if f == nil {
+		return "", false
 	}
-	return includer.end, true, true
+	return ix.unit.files[f.index], true
 }
 
 // leaveLocked records what a scan of uri, a file of the unit, did, and reports

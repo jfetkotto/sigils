@@ -128,6 +128,9 @@ type includeResolver struct {
 	cache    *includeCache              // nil: no caching
 	memo     map[includeKey]memoInclude // what this scan has already resolved
 	texts    map[string]string          // the header at each path, as this scan read it
+	// open, if set, gives a header's open editor buffer by path, read in
+	// place of the file on disk.
+	open func(path string) (string, bool)
 }
 
 type memoInclude struct{ uri, text string }
@@ -135,6 +138,19 @@ type memoInclude struct{ uri, text string }
 // read returns the text of the header at path, checking it on disk once per
 // scan however many places include it.
 func (r *includeResolver) read(path string) (string, error) {
+	if text, ok := r.texts[path]; ok {
+		return text, nil
+	}
+	if r.open != nil {
+		// Never put in the cache: the buffer is not what is on disk.
+		if text, ok := r.open(path); ok {
+			if r.texts == nil {
+				r.texts = make(map[string]string)
+			}
+			r.texts[path] = text
+			return text, nil
+		}
+	}
 	if r.cache == nil {
 		data, err := os.ReadFile(path)
 		return string(data), err
@@ -153,8 +169,18 @@ func (r *includeResolver) read(path string) (string, error) {
 }
 
 // newIncludeResolverFactory returns a sv.ResolverFactory that builds a
-// fresh includeResolver, configured with incdirs, on every call.
+// fresh includeResolver, configured with incdirs, on every call. Its
+// resolvers read headers from disk only.
 func newIncludeResolverFactory(incdirs []string, cache *includeCache) sv.ResolverFactory {
+	return newBufferedIncludeResolverFactory(incdirs, cache, nil)
+}
+
+// newBufferedIncludeResolverFactory is newIncludeResolverFactory whose
+// resolvers read a header from its open editor buffer when it has one (open
+// reports the buffer's text by path), as the server reads every other file:
+// the includer of a header being edited then sees the edit, which is how the
+// header's diagnostics stay live (see Server.rescanIncluder).
+func newBufferedIncludeResolverFactory(incdirs []string, cache *includeCache, open func(path string) (string, bool)) sv.ResolverFactory {
 	// incdirs is shared read-only across every resolver instance the
 	// factory produces -- safe, since nothing ever mutates it after the
 	// factory is built (a workspace rebuild replaces the factory itself,
@@ -162,7 +188,7 @@ func newIncludeResolverFactory(incdirs []string, cache *includeCache) sv.Resolve
 	// place).
 	dirs := slices.Clone(incdirs)
 	return func() sv.IncludeResolver {
-		return &includeResolver{incdirs: dirs, seen: make(map[string]bool), cache: cache}
+		return &includeResolver{incdirs: dirs, seen: make(map[string]bool), cache: cache, open: open}
 	}
 }
 

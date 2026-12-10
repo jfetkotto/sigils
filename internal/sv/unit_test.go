@@ -296,3 +296,45 @@ func TestUnitHeaderScannedOnItsOwn(t *testing.T) {
 	w.check(t, "body.svh", "DEPTH WIDTH")
 	w.check(t, "inner.svh", "INNER")
 }
+
+// A header that only parses where it is included (here, case items inside an
+// always block) takes its diagnostics from its includer's scan, never from its
+// own: an error in it is reported at the header's line, and a rescan of the
+// includer clears it once fixed.
+func TestUnitHeaderDiagnosticsComeFromItsIncluder(t *testing.T) {
+	items := "2'd0: y = 1'b0;\ndefault: y = 1'b1;\n"
+	top := "module m (input logic [1:0] x, output logic y);\n  always_comb begin\n    case (x)\n      `include \"items.svh\"\n    endcase\n  end\nendmodule\n"
+	w := newUnitWorkspace([]string{"top.sv"}, texts("items.svh", items, "top.sv", top))
+	items_ := "file:///items.svh"
+	w.ix.SetFile(items_, items)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh after its own scan: %+v", d)
+	}
+	if inc, ok := w.ix.UnitIncluder(items_); !ok || inc != "file:///top.sv" {
+		t.Errorf("UnitIncluder = %q, %v", inc, ok)
+	}
+	if _, ok := w.ix.UnitIncluder("file:///top.sv"); ok {
+		t.Error("a file of the unit has no includer")
+	}
+
+	broken := "2'd0: y = ;\ndefault: y = 1'b1;\n"
+	w.texts[items_] = broken
+	w.ix.SetFile(items_, broken)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh's own scan reported %+v", d)
+	}
+	w.ix.SetFile("file:///top.sv", top)
+	if d := w.ix.Diagnostics(items_); len(d) == 0 || d[0].Line != 0 {
+		t.Errorf("items.svh after its includer's scan: %+v", d)
+	}
+	if d := w.ix.Diagnostics("file:///top.sv"); len(d) != 0 {
+		t.Errorf("top.sv: %+v", d)
+	}
+
+	w.texts[items_] = items
+	w.ix.SetFile(items_, items)
+	w.ix.SetFile("file:///top.sv", top)
+	if d := w.ix.Diagnostics(items_); len(d) != 0 {
+		t.Errorf("items.svh once fixed: %+v", d)
+	}
+}
