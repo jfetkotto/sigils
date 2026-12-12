@@ -360,6 +360,8 @@ type Diagnostic struct {
 	Line      int
 	Character int
 	Message   string
+	// Clause is the IEEE 1800-2023 clause that states the rule, "" for none.
+	Clause string
 }
 
 // diagnosticsByFile merges svparse's preprocessor and parser error lists
@@ -372,10 +374,10 @@ type Diagnostic struct {
 func diagnosticsByFile(uri string, ppErrs []preprocessor.Error, parseErrs []parser.Error) map[string][]Diagnostic {
 	diags := map[string][]Diagnostic{uri: nil}
 	for _, e := range ppErrs {
-		diags[e.File] = append(diags[e.File], Diagnostic{Line: e.Line, Character: e.Character, Message: e.Message})
+		diags[e.File] = append(diags[e.File], Diagnostic{Line: e.Line, Character: e.Character, Message: e.Message, Clause: e.Clause})
 	}
 	for _, e := range parseErrs {
-		diags[e.File] = append(diags[e.File], Diagnostic{Line: e.Line, Character: e.Character, Message: e.Message})
+		diags[e.File] = append(diags[e.File], Diagnostic{Line: e.Line, Character: e.Character, Message: e.Message, Clause: e.Clause})
 	}
 	return diags
 }
