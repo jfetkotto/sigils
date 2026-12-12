@@ -15,7 +15,7 @@ const maxIncrementalNameChanges = 64
 
 // sortedNamesLocked returns every name with at least one declaration, in
 // ascending order, for prefix queries to binary-search (see
-// CompleteSymbols). It is built on first use and then kept current by
+// CompleteSymbolsAt). It is built on first use and then kept current by
 // syncNamesLocked; the result must not be modified.
 //
 // Building here, under the read lock, is safe: byName can't change while

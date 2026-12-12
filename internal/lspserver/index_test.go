@@ -211,10 +211,10 @@ func TestScanIncludeDiscoveredFilesDoesNotOverwriteOpenBufferOccurrences(t *test
 
 	s.rebuildIndex(context.Background(), d, nil)
 
-	if locs := s.index.Occurrences("buffer_only_ref"); len(locs) == 0 {
+	if locs := s.index.ScopedOccurrences(defsURI, 0, 0, "buffer_only_ref", "", false); len(locs) == 0 {
 		t.Fatalf("expected the open buffer's own occurrence data for defs.svh to survive the rebuild")
 	}
-	if locs := s.index.Occurrences("disk_only_ref"); len(locs) != 0 {
+	if locs := s.index.ScopedOccurrences(defsURI, 0, 0, "disk_only_ref", "", false); len(locs) != 0 {
 		t.Fatalf("expected the on-disk content to NOT overwrite the open buffer's occurrence data, got %+v", locs)
 	}
 }

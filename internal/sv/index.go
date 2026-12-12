@@ -8,7 +8,6 @@ import (
 	"sync/atomic"
 
 	"github.com/jfetkotto/svparse/v2/ast"
-	"github.com/jfetkotto/svparse/v2/lexer"
 	"github.com/jfetkotto/svparse/v2/preprocessor"
 )
 
@@ -171,7 +170,7 @@ type ownedLink struct {
 // svparse's semantic model first and this index is the fallback.
 //
 // Beyond declarations, Index also tracks every identifier *occurrence*
-// (see Occurrence, occByName below), built by the same Scan call
+// (see Occurrence, occByName below), built by the same scan call
 // SetFile already makes for declarations -- so references/rename/
 // documentHighlight can query pre-built data instead of re-reading a
 // file from disk and re-tokenizing it on every request. This trades
@@ -234,7 +233,7 @@ type Index struct {
 	errByURI map[string][]Diagnostic
 
 	// importsByURI[uri] holds every import statement in uri, attributed
-	// and Parent-scoped exactly like files' declarations (see Scan) --
+	// and Parent-scoped exactly like files' declarations (see scan) --
 	// consulted only by lookupInImportsRefsLocked, never by name lookup,
 	// completion, or hover directly (an import doesn't declare a name of
 	// its own -- see importDecl's doc comment).
@@ -483,7 +482,7 @@ func (ix *Index) SetIncludeResolverFactory(factory ResolverFactory) {
 	ix.resolverFactory = factory
 }
 
-// SetInitialMacros configures the object-like macros (see Scan's doc
+// SetInitialMacros configures the object-like macros (see scan's doc
 // comment) seeded into every subsequent SetFile call's preprocessing --
 // the workspace's captured `+define+` entries. A nil map (the default)
 // means no macros are seeded beyond whatever each file `defines itself.
@@ -545,7 +544,7 @@ func (ix *Index) IsReference(uri string) bool {
 // publishDiagnostics republished.
 //
 // A declaration or diagnostic reached via `include may belong to a
-// different file than uri (see Scan/declarationsFromAST) -- that file's
+// different file than uri (see scan/declarationsFromAST) -- that file's
 // own bucket is replaced too, but its occurrences and dependency-graph
 // entry are left alone; those only ever come from that file's own direct
 // SetFile call, if one happens (see internal/lspserver's watch/rebuild
@@ -920,7 +919,7 @@ func (ix *Index) clearScanBucketsLocked(uri string) {
 // removeDeclarationsLocked drops uri's declaration entries only, leaving
 // its occurrences and dependency-graph entry untouched -- used when
 // rewriting just the declaration bucket for a file discovered as a side
-// effect of scanning a different file's `include (see Scan/SetFile),
+// effect of scanning a different file's `include (see scan/SetFile),
 // which has no occurrences or dependency data of its own to touch here.
 func (ix *Index) removeDeclarationsLocked(uri string) {
 	// A file typically declares the same name only once, but prototypes
@@ -1734,18 +1733,6 @@ func (ix *Index) Typedef(name string) (Declaration, bool) {
 	return *d, true
 }
 
-// Occurrences returns every identifier occurrence of name across the
-// whole index, unrestricted -- see Index's doc comment for why this is
-// pre-built rather than scanned at request time. ScopedOccurrences is
-// almost always the better choice when resolving a reference at a
-// specific position; this is the unrestricted building block it falls
-// back to when it can't confirm a scope-restriction is safe.
-func (ix *Index) Occurrences(name string) []Location {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	return ix.occurrencesLocked(name)
-}
-
 // OccurrencesInFile is ScopedOccurrences restricted to one file, for
 // document highlight -- a within-document visual aid that discards
 // everything outside the current file anyway.
@@ -2455,17 +2442,21 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 	return dedupLocations(out)
 }
 
-// CompleteSymbols returns the first limit distinct declared names starting
+// CompleteSymbolsAt returns the first limit distinct declared names starting
 // with prefix, in name order, across the whole index -- for general
 // identifier completion (types, functions, tasks, classes, packages, enum
 // members, ...). It's deliberately not scope-restricted the way
 // FindDefinition is: every matching name anywhere in the workspace is a
 // candidate, since narrowing that down correctly would need the same
 // reachability information a real elaborator has and this lexical index
-// doesn't. CompleteSymbolsAt applies the one restriction that does not need
-// it: a class member the cursor cannot access (local or protected, LRM 8.18)
-// is left out. A name that happens to be declared multiple times (e.g. a
+// doesn't. A name that happens to be declared multiple times (e.g. a
 // prototype and its out-of-line body) is only returned once.
+//
+// The one restriction applied needs no elaborator: a name whose every
+// declaration is a class member the cursor, at line and character of uri,
+// cannot reach is left out (LRM 8.18). A local member is reached only inside
+// its own class, nested classes and out-of-block methods included; a
+// protected one also inside a class derived from it.
 //
 // truncated reports that at least one further match existed beyond limit,
 // so the caller can mark its response incomplete. A limit <= 0 means no cap
@@ -2473,17 +2464,6 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 // the sorted name list (see sortedNamesLocked), found by binary search, so
 // a request costs its result size rather than a pass over every name in
 // the workspace -- completion runs on every keystroke.
-func (ix *Index) CompleteSymbols(prefix string, limit int) (syms []Symbol, truncated bool) {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	return ix.completeLocked(prefix, limit, nil)
-}
-
-// CompleteSymbolsAt is CompleteSymbols for a cursor at line and character
-// of uri: it leaves out a name whose every declaration is a class member the
-// cursor cannot reach (LRM 8.18). A local member is reached only inside its
-// own class, nested classes and out-of-block methods included; a protected
-// one also inside a class derived from it.
 func (ix *Index) CompleteSymbolsAt(uri string, line, character int, prefix string, limit int) (syms []Symbol, truncated bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -2752,7 +2732,7 @@ func (ix *Index) lookupQualifiedRefsLocked(qualifier, name string) ([]declRef, b
 // FindInstantiationPort/InstantiationPortInfo, mirroring
 // lookupQualifiedRefsLocked's "find container by name globally, then its
 // children" shape, but keyed by an instantiation's implicit module-name
-// context (see InstantiationPortNameAt/InstantiationParamNameAt) rather
+// context (see InstantiationPortNameIn/InstantiationParamNameIn) rather
 // than an explicit "::" qualifier.
 func (ix *Index) lookupInstantiationPortRefsLocked(moduleName, portName string) ([]declRef, bool) {
 	var out []declRef
@@ -2773,7 +2753,7 @@ func (ix *Index) lookupInstantiationPortRefsLocked(moduleName, portName string) 
 // instantiation site resolves to leaf's own "clk" port declaration) or,
 // identically, a parameter override's name (".WIDTH(" resolves to
 // leaf's own "WIDTH" parameter declaration, see
-// InstantiationParamNameAt) -- used for go-to-definition/declaration on
+// InstantiationParamNameIn) -- used for go-to-definition/declaration on
 // either kind of connection site, neither of which has any scope-chain
 // link to the instantiated module at all (the connection site's
 // enclosing scope is the instantiating module, not the instantiated
@@ -3006,7 +2986,7 @@ func before(l1, c1, l2, c2 int) bool {
 }
 
 // FileDeclarations returns a copy of uri's declarations, in the same order
-// and with the same Parent indices ScanDeclarations produced, for building
+// and with the same Parent indices scan produced, for building
 // a per-file symbol tree (documentSymbol) or filtering by kind
 // (foldingRange).
 func (ix *Index) FileDeclarations(uri string) []Declaration {
@@ -3026,14 +3006,14 @@ func IsContainer(kind Kind) bool {
 
 // WorkspaceSymbols returns the first limit declarations whose name contains
 // query (case-insensitive substring match -- deliberately more permissive
-// than CompleteSymbols' prefix match, since this backs an explicit "jump to
+// than CompleteSymbolsAt's prefix match, since this backs an explicit "jump to
 // symbol" search box rather than as-you-type completion, and a picker user
 // typing "axi" expects to find AXI_master), across the whole workspace.
-// Unlike CompleteSymbols, every declaration site is returned, not
+// Unlike CompleteSymbolsAt, every declaration site is returned, not
 // deduplicated by name.
 //
 // truncated, and a limit <= 0 meaning no cap, work exactly as in
-// CompleteSymbols -- and matter more here, since clients routinely fire an
+// CompleteSymbolsAt -- and matter more here, since clients routinely fire an
 // empty query the moment the picker opens, which matches every declaration
 // in the workspace.
 //
@@ -3075,29 +3055,6 @@ func (ix *Index) WorkspaceSymbols(query string, limit int) (syms []SymbolLocatio
 		}
 	}
 	return top.sorted()
-}
-
-// FindOccurrences lexes text and returns every identifier-like token equal
-// to name. Comments and string literals are already skipped by the lexer,
-// so this won't match text that merely looks like the name inside one.
-// It's a standalone, stateless utility (mainly useful for testing
-// occurrence-finding in isolation) -- Index.SetFile builds the same
-// information via Scan and keeps it up to date incrementally, and
-// Index.ScopedOccurrences is what actually backs
-// references/rename/documentHighlight; see Index's doc comment for why
-// that's the better choice at request time.
-func FindOccurrences(text string, name string) []Occurrence {
-	if name == "" {
-		return nil
-	}
-	lexToks, _ := lexer.Lex(text)
-	var out []Occurrence
-	for _, occ := range occurrencesFromSVParseTokens(lexToks) {
-		if occ.Name == name {
-			out = append(out, occ)
-		}
-	}
-	return out
 }
 
 // sortedKeys returns m's keys in ascending order: map iteration order is

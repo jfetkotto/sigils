@@ -7,7 +7,23 @@ import (
 	svtoken "github.com/jfetkotto/svparse/v2/token"
 )
 
-// InstantiationContextAt inspects text up to (line, character) and reports
+// Tokens is a whole document already lexed, so a caller that makes several
+// probes against the same text (goto-definition, hover and find-references
+// look for both a port connection and a parameter override) pays for lexing
+// once rather than once per probe. Lexing is a whole-file operation, so on a
+// large file the difference is per-keystroke visible.
+type Tokens []svtoken.Token
+
+// Lex tokenizes text for the "...In" functions of this package. Lex errors are
+// ignored deliberately: these are lexical heuristics run against text the
+// user is still typing, and a partial token stream is exactly what they
+// need to work on.
+func Lex(text string) Tokens {
+	toks, _ := lexer.Lex(text)
+	return toks
+}
+
+// InstantiationContextIn inspects toks up to (line, character) and reports
 // whether the cursor sits inside an instantiation's port-connection parens
 // -- "ModuleName [#(overrides)] instanceName [dims] ( ... <cursor> ... )"
 // -- for named-port completion. It walks the token stream up to the
@@ -30,53 +46,21 @@ import (
 // connected reports the port names already given an explicit ".name("
 // connection earlier in the same (still-open) parens, so the caller can
 // exclude them from suggestions.
-func InstantiationContextAt(text string, line, character int) (moduleName string, connected map[string]bool, ok bool) {
-	return InstantiationContextIn(Lex(text), line, character)
-}
-
-// Tokens is a whole document already lexed, so a caller that makes several
-// instantiation-context probes against the same text pays for lexing once
-// rather than once per probe. Every "...At(text, ...)" function in this
-// file is a thin wrapper that lexes and delegates to its "...In(toks, ...)"
-// counterpart -- convenient for a single probe or a test, but a request
-// handler that probes for both a port connection and a parameter override
-// (as goto-definition, hover, and find-references all do) should Lex once
-// and use the "In" form. Lexing is a whole-file operation, so on a large
-// file the difference is per-keystroke visible.
-type Tokens []svtoken.Token
-
-// Lex tokenizes text for the "...In" functions below. Lex errors are
-// ignored deliberately: these are lexical heuristics run against text the
-// user is still typing, and a partial token stream is exactly what they
-// need to work on.
-func Lex(text string) Tokens {
-	toks, _ := lexer.Lex(text)
-	return toks
-}
-
-// InstantiationContextIn is InstantiationContextAt against an
-// already-lexed document -- see Tokens.
 func InstantiationContextIn(toks Tokens, line, character int) (moduleName string, connected map[string]bool, ok bool) {
 	return instantiationContextAt(toks, line, character, instantiationModuleTokenBefore)
 }
 
-// InstantiationParamContextAt is InstantiationContextAt's counterpart for
+// InstantiationParamContextIn is InstantiationContextIn's counterpart for
 // a "#( ... )" parameter-override list instead of the port-connection
 // "( ... )" -- "ModuleName #( .WIDTH(8), <cursor> )", not "ModuleName
 // u0 ( <cursor> )". Same lexical-heuristic caveats and connected/ok
-// semantics as InstantiationContextAt; see
+// semantics as InstantiationContextIn; see
 // instantiationModuleTokenBeforeParamList for the one part that differs.
-func InstantiationParamContextAt(text string, line, character int) (moduleName string, connected map[string]bool, ok bool) {
-	return InstantiationParamContextIn(Lex(text), line, character)
-}
-
-// InstantiationParamContextIn is InstantiationParamContextAt against an
-// already-lexed document -- see Tokens.
 func InstantiationParamContextIn(toks Tokens, line, character int) (moduleName string, connected map[string]bool, ok bool) {
 	return instantiationContextAt(toks, line, character, instantiationModuleTokenBeforeParamList)
 }
 
-// instantiationContextAt is InstantiationContextAt/InstantiationParamContextAt's
+// instantiationContextAt is InstantiationContextIn/InstantiationParamContextIn's
 // shared implementation: find the innermost still-open "(" before
 // (line, character), identify what construct it belongs to via
 // findModule (the only thing that differs between a port-connection list
@@ -236,22 +220,16 @@ func skipBalancedBack(toks []svtoken.Token, idx int, open, close svtoken.Kind) (
 	return 0, false
 }
 
-// InstantiationPortNameAt reports the module a named port connection's
+// InstantiationPortNameIn reports the module a named port connection's
 // port-name token belongs to, if (line, word, wordStart) is exactly such
 // a token -- the identifier immediately after a still-open
-// instantiation's depth-0 "." (see InstantiationContextAt's connected
+// instantiation's depth-0 "." (see InstantiationContextIn's connected
 // map). wordStart must be word's own start column (as WordAt returns),
-// not the raw cursor position: InstantiationContextAt's backward scan
+// not the raw cursor position: InstantiationContextIn's backward scan
 // only includes tokens strictly BEFORE the position it's given, so
 // probing at wordStart+len(word) (word's END) guarantees word's own
 // token is always included regardless of exactly where the cursor
 // landed within it.
-func InstantiationPortNameAt(text string, line int, word string, wordStart int) (moduleName string, ok bool) {
-	return InstantiationPortNameIn(Lex(text), line, word, wordStart)
-}
-
-// InstantiationPortNameIn is InstantiationPortNameAt against an
-// already-lexed document -- see Tokens.
 func InstantiationPortNameIn(toks Tokens, line int, word string, wordStart int) (moduleName string, ok bool) {
 	moduleName, connected, ok := InstantiationContextIn(toks, line, wordStart+UTF16Len(word))
 	if !ok || !connected[word] {
@@ -260,15 +238,9 @@ func InstantiationPortNameIn(toks Tokens, line int, word string, wordStart int) 
 	return moduleName, true
 }
 
-// InstantiationParamNameAt mirrors InstantiationPortNameAt exactly (see
+// InstantiationParamNameIn mirrors InstantiationPortNameIn exactly (see
 // its doc comment for the wordStart/word-end reasoning), for a parameter
 // override's name ("#( .WIDTH(8) )") instead of a port connection's.
-func InstantiationParamNameAt(text string, line int, word string, wordStart int) (moduleName string, ok bool) {
-	return InstantiationParamNameIn(Lex(text), line, word, wordStart)
-}
-
-// InstantiationParamNameIn is InstantiationParamNameAt against an
-// already-lexed document -- see Tokens.
 func InstantiationParamNameIn(toks Tokens, line int, word string, wordStart int) (moduleName string, ok bool) {
 	moduleName, connected, ok := InstantiationParamContextIn(toks, line, wordStart+UTF16Len(word))
 	if !ok || !connected[word] {

@@ -3,14 +3,14 @@
 // svparse (github.com/jfetkotto/svparse/v2) -- a real lexer, preprocessor
 // (macro expansion, conditional compilation, `include resolution), and
 // full parser (declarations, expressions, statements, generate constructs,
-// assertions) -- via Scan, which translates svparse's AST
+// assertions) -- via scan, which translates svparse's AST
 // into this package's own flat Declaration/Occurrence model. This package
 // does no parsing of its own: it's an adapter over svparse's
 // output plus the workspace-scoped index/resolution logic (Index) built on
 // top of it, the same separation svparse itself uses between its
 // token/lexer, ast/parser package pairs.
 //
-// Scan collects declarations, name occurrences and outline structure; nested
+// scan collects declarations, name occurrences and outline structure; nested
 // blocks and statements are not indexed here, and ScanResult.File keeps the
 // whole tree for internal/semantic. See Index's own doc comment for what
 // "scope-aware" means for the lexical index built on top of that.
@@ -127,7 +127,7 @@ const (
 
 // Declaration is a named construct found while scanning a source file.
 // Parent is an index into the same []Declaration slice within the same
-// file's bucket (see Scan), or -1 if the declaration is at file (top)
+// file's bucket (see scan), or -1 if the declaration is at file (top)
 // scope -- including the first declaration on the far side of an
 // `include boundary, whose lexical parent lives in a different file (see
 // declarationsFromAST).
@@ -254,7 +254,7 @@ type connectionSite struct {
 	Line, Character int
 }
 
-// Scan returns text's declarations -- bucketed by the file each one
+// scan returns text's declarations -- bucketed by the file each one
 // actually belongs to, see declarationsFromAST -- every identifier
 // occurrence in it, and every preprocessing/parsing error recorded along
 // the way, also bucketed by file (see ScanResult). Index.SetFile uses this
@@ -274,17 +274,12 @@ type connectionSite struct {
 // cross-file includes aren't relevant; a bare `include then becomes a
 // recorded (non-fatal) preprocessing error instead of pulling in content.
 //
-// initialMacros seeds object-like macros as if `defined before text's
+// opts.InitialMacros seeds object-like macros as if `defined before text's
 // first token -- the workspace's captured `+define+` entries (see
 // workspace.FilelistDiscoverer.Defines), so a company-wide flag can gate
-// an `ifdef the same way an in-source `define would. Pass nil where none
-// apply.
-func Scan(uri, text string, resolver IncludeResolver, initialMacros map[string]string) ScanResult {
-	return scan(uri, text, resolver, preprocessor.Options{InitialMacros: initialMacros})
-}
-
-// scan is Scan with the preprocessor's options, for a file that starts from
-// the definitions of the files before it.
+// an `ifdef the same way an in-source `define would. It is nil where none
+// apply. A file that starts from the definitions of the files before it has
+// them in opts too.
 func scan(uri, text string, resolver IncludeResolver, opts preprocessor.Options) ScanResult {
 	lexToks, _ := lexer.Lex(text) // lex errors don't block occurrence collection -- best-effort on malformed/mid-edit text
 	res := ScanResult{Occurrences: occurrencesFromSVParseTokens(lexToks)}
@@ -317,7 +312,7 @@ func scan(uri, text string, resolver IncludeResolver, opts preprocessor.Options)
 	return res
 }
 
-// ScanResult is everything one Scan call produces. Every map is keyed by
+// ScanResult is everything one scan call produces. Every map is keyed by
 // the URI each entry belongs to, which for anything reached through an
 // `include is the included file rather than the one scanned.
 type ScanResult struct {
@@ -383,13 +378,6 @@ func diagnosticsByFile(uri string, ppErrs []preprocessor.Error, parseErrs []pars
 		diags[e.File] = append(diags[e.File], Diagnostic{Line: e.Line, Character: e.Character, Message: e.Message})
 	}
 	return diags
-}
-
-// ScanDeclarations is a convenience wrapper around Scan for callers that
-// only want one file's own declarations and don't need cross-file include
-// resolution or initial macros -- mainly tests.
-func ScanDeclarations(uri, text string) []Declaration {
-	return Scan(uri, text, nil, nil).Decls[uri]
 }
 
 // declarationsFromAST walks f's declarations and buckets them by the URI
