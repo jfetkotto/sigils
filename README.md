@@ -1,6 +1,6 @@
 # sigils
 
-A SystemVerilog language server, built on [`svparse`](https://github.com/jfetkotto/svparse) (lexer/preprocessor/parser) and [`glsp`](https://github.com/tliron/glsp) (LSP transport).
+A SystemVerilog language server, built on [`svparse`](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport).
 
 The name is a backronym (**S**till **I**ndexing, **G**ive **I**t **L**onger, **S**orry), or maybe it's that sigils are magical symbols, who knows?
 
@@ -45,21 +45,26 @@ or `@v0.1.0` etc. for a specific release.
 sigils version
 ```
 
+Flags, for your editor's server command: `-log-file <path>` (log there instead of stderr) and `-verbosity <n>` (-4 none to 2 debug). `sigils init` writes a config file (see [Configuration](#configuration)).
+
 ## Features
 
 - Go to definition / declaration, including on an `` `include`` path, which jumps to the file the include actually resolved to (through the filelist's `+incdir+` set, not a relative-path guess)
-- Hover (types, port/parameter details, doc-adjacent info)
+- Semantic tokens: every name the semantic model resolves is coloured by what it is (package, type, parameter, port, signal, function, enum member, ...); `semanticTokens: false` in `.sigils.yaml` turns it off
+- Outline: modules, ports and declarations, plus `always`/`initial`/`final` processes (with their sensitivity) and generate constructs, with the declarations inside nested under them
+- Hover (the declaration, plus what the name or expression means: resolved type, width, and constant value, including the width an assignment evaluates it at)
 - Completion: symbol names, and named port/parameter-connection completion (`.name(`) at instantiation sites, snippet-aware
-- Document symbols (outline)
+- Signature help: the signature of the function or task being called, with the argument being typed highlighted
+- Folding ranges
 - Workspace symbol search
 - Find references / rename, correctly scoped workspace-wide, including named instantiation-connection sites, resolved from either the port's declaration or any of its connection sites
 - Document highlight
-- Diagnostics (push model): svparse's own preprocessor/parser errors, republished on open, edit, and file-watcher-triggered reindex (including a cascade to every file that `` `include``s a changed one)
+- Diagnostics (push model): svparse's preprocessor/parser errors plus semantic and lint findings (see Configuration), republished on open, edit, and file-watcher-triggered reindex (including a cascade to every file that `` `include``s a changed one)
 - Workspace/file discovery: finds the root by walking upward for a `.sigils.yaml` marker, then recursively expands its filelists into the full source set (symlink-aware, so a read-only network-cache repo checkout still indexes correctly)
 
 ## Configuration
 
-`sigils init [dir]` writes a `.sigils.yaml` for you (in `dir`, default the current directory). Replace the `path/to/filelist.f` placeholder with your top-level filelist (or pass `-filelist path`, repeatable, to name it up front). It will not overwrite an existing file without `-force`, and `-print` shows the file instead of writing it.
+`sigils init [dir]` writes a `.sigils.yaml` for you (in `dir`, default the current directory). It spells out every option, with each lint rule at the level it runs at by default, so there is something complete to edit; replace the `path/to/filelist.f` placeholder with your top-level filelist (or pass `-filelist path`, repeatable, to name it up front). It will not overwrite an existing file without `-force`, and `-print` shows the file instead of writing it.
 
 A `.sigils.yaml` file at the workspace root marks the root (the same way `.git` does) and names one or more top-level filelists:
 
@@ -68,16 +73,46 @@ filelists:
   - path/to/top/filelist.f
 ```
 
+The source files of `filelists` are read as a compiler given the whole list would read them: a `` `define `` in one file holds in the files after it, until an `` `undef ``. When an edit changes a definition, the later files that use it are reread about half a second after you stop typing. A header guarded against repeated inclusion therefore expands once per list, not once per file. Library (`-v`) files are read on their own, with only the `+define+` macros. This adds an ordered pass before indexing; `carryMacros: false` turns it off and reads every file on its own.
+
+A workspace that builds the same sources two ways (an ASIC netlist and an FPGA prototype, say) can name the second build's filelists too, so the names only it declares still resolve:
+
+```yaml
+filelists:
+  - asic/top.f
+referenceFilelists:
+  - fpga/design.f
+```
+
+Files reached only through `referenceFilelists` are read so goto-definition, hover and completion find what they declare. Each is scanned under the `+define+` and `+incdir+` of its own filelist, so its conditional code follows its own build (an interface declared under `` `ifdef PROTOTYPE `` is there), and none of its defines reach the files of `filelists`. They are not part of the design the semantic model and diagnostics check: no diagnostics or lint for them (syntax errors show only while the file is open), and a file `filelists` also reaches stays in that view. Where both define a name, the design's declaration wins. The `` `ifdef `` code of the other build is not active in your view.
+
+Semantic diagnostics (unresolved modules, illegal assignments and drivers, duplicate definitions, and the other checks svparse's semantic model makes) are published a moment after the last edit, in addition to the immediate syntax errors. A file that does not parse shows only its syntax errors. To keep syntax errors only, set `semanticDiagnostics: false`.
+
+`checkAssignments: true` also type-checks continuous and procedural assignments (an `enum` assigned an integer, unpacked arrays of different sizes, a class handle assigned a number), using the parameter values of each instance. It is off by default because on a large design it can add half again to the time elaboration takes and about a third to the memory used. Elaboration is stopped after 5 seconds, so on a design that is already slow to elaborate, turning this on can lose findings. It has no effect with `semanticDiagnostics: false`.
+
+On a large workspace (where the whole pass takes more than about 0.3 s) a change is analysed for the changed file only, so its errors and lint findings appear in about a second on a million-line design; the whole workspace is re-checked about two seconds after you stop typing, which refreshes other files the change affected. When a big workspace is first opened, the open files are answered before the rest.
+
+svparse's lint rules (unused and undriven signals, latch inference, blocking assignments in sequential blocks, width truncation, overlapping drivers, and so on) are published with them, as warnings or hints. Tune them in the same file, using the rule names from `svparse lint --list-rules`:
+
+```yaml
+lint:
+  rules:
+    unused-signal: "off"
+    implicit-net: error
+  ignore:
+    - third_party/**
+```
+
+`lint: {enabled: false}` turns them off. A single finding can be silenced in the source with `// svparse: disable=<rule>` (this line), `disable-next-line=<rule>` or `disable-file=<rule>`. Lint stops with the semantic diagnostics when `semanticDiagnostics: false`.
+
+Go-to-definition and find-references can be answered from svparse's semantic model, which resolves names through scopes, imports, packages, instance ports and parameters and class members instead of by spelling, and tells apart same-named symbols (a local shadowing a port, one signal name in two modules). It is off by default; turn it on with `semanticNavigation: true`. Where the model has no answer for a request (an `import` line, a name it cannot resolve) the lexical lookup answers it. The first request after an edit rebuilds the index of the whole workspace (about 11 ms on the benchmark workspace). Rename follows the model too when it resolves the name: it renames the references the model resolved, the member selects of that name it could not resolve and, for a function or task argument, the sites that name it in a call. It stays lexical, with the same filtering as find-references, when any indexed file in the workspace does not parse, when the name is written in a `with` clause (LRM 18.7), or when the model has no answer.
+
 Each filelist entry may itself point at other filelists (nested, resolved recursively) or at source files directly. If no `.sigils.yaml` is found above the files you open, `sigils` still runs. It just has nothing indexed beyond whatever's currently open in the editor.
 
 ## Limitations
 
-`sigils` indexes via svparse, which is **declaration-grade**, not a full elaborator:
-
-- Expression/statement grammar and procedural bodies (`always`, function/task bodies, constraints) are recognized and skipped, not parsed
-- No type-checking, width-checking, or elaboration: diagnostics are syntax-level only (malformed directives, unterminated constructs, unresolved `` `include``s), with a minimal-range, push-only (no LSP 3.17 pull) shape
-- Unsupported constructs: non-ANSI port declarations, `specparam`, user-defined nettypes, class parameterization (`#(...)` on a class type, `extends`, or instantiation), `` `begin_keywords``/`` `end_keywords``, and a bare (non-typedef'd) enum/struct/union used inline as a variable's type
-- A couple of narrow preprocessor edge cases: the escaped-quote-within-stringify macro operator, and an `` `include`` argument built via macro expansion
+- svparse's [known differences](https://github.com/jfetkotto/svparse#known-differences) apply: a few illegal constructs are not reported (an output port driving an enum variable, for one), `defparam` paths with indices are not followed, and the undeclared-name check does not look into primitives (UDPs) or checkers
+- Diagnostics are push-only (no LSP 3.17 pull)
 - POSIX paths only: `file://` URIs with a Windows drive letter aren't converted to native paths, so Windows isn't supported
 
 ## Helix example

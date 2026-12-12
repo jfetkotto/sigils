@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jfetkotto/svparse/v2/lint"
+
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -44,6 +46,23 @@ func TestInitWritesAConfigTheServerAccepts(t *testing.T) {
 	}
 	if len(cfg.Filelists) != 1 || cfg.Filelists[0] != PlaceholderFilelist {
 		t.Errorf("filelists: %v", cfg.Filelists)
+	}
+	if !cfg.SemanticDiagnosticsEnabled() || !cfg.SemanticTokensEnabled() || cfg.SemanticNavigationEnabled() || !cfg.LintEnabled() {
+		t.Errorf("defaults: %+v", cfg)
+	}
+	// Every lint rule is spelt out at its default level, and the settings
+	// validate against svparse's own checker.
+	lc := lint.Config{Rules: cfg.Lint.Rules, Ignore: cfg.Lint.Ignore}
+	if err := lc.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range lint.Rules() {
+		if got := cfg.Lint.Rules[r.Name]; got != r.Severity.String() {
+			t.Errorf("rule %s: %q, want %q", r.Name, got, r.Severity)
+		}
+	}
+	if len(cfg.Lint.Rules) != len(lint.Rules()) {
+		t.Errorf("%d rules written, %d exist", len(cfg.Lint.Rules), len(lint.Rules()))
 	}
 }
 

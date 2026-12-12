@@ -10,10 +10,12 @@ import (
 )
 
 // TextDocumentReferences finds every occurrence relevant to the
-// identifier under the cursor (see scopedOccurrences for exactly what
+// identifier under the cursor. With semanticNavigation on it asks the
+// semantic model first (semanticReferences); otherwise, or when that has no
+// answer, it uses the lexical index (see scopedOccurrences for exactly what
 // "relevant" means -- workspace-wide for a module/class/etc., restricted
-// to the enclosing module/interface/program when that's safe). When
-// IncludeDeclaration is false, occurrences that are themselves a
+// to the enclosing module/interface/program when that's safe). On the lexical
+// path, when IncludeDeclaration is false, occurrences that are themselves a
 // declaration site of that name (anywhere within the already-computed
 // result set) are filtered out.
 func (s *Server) TextDocumentReferences(_ *glsp.Context, params *protocol.ReferenceParams) ([]protocol.Location, error) {
@@ -23,6 +25,9 @@ func (s *Server) TextDocumentReferences(_ *glsp.Context, params *protocol.Refere
 	}
 	line, character := int(params.Position.Line), int(params.Position.Character)
 
+	if locs, ok := s.semanticReferences(params.TextDocument.URI, params.Position, params.Context.IncludeDeclaration); ok {
+		return locs, nil
+	}
 	word, start, ok := sv.WordAt(text, line, character)
 	if !ok {
 		return nil, nil
@@ -62,9 +67,12 @@ func excludeDeclarationSites(locs []protocol.Location, declLocs []sv.Location, h
 	return filtered
 }
 
-// TextDocumentRename renames the identifier under the cursor everywhere
-// scopedOccurrences finds it relevant (always including declaration
-// sites, unlike references). The scope restriction cuts down false
+// TextDocumentRename renames the identifier under the cursor everywhere it is
+// relevant (always including declaration sites, unlike references). With
+// semanticNavigation on it uses the semantic model when that resolves the name
+// (semanticRenameLocations, which declines when any indexed file has a syntax
+// error or the name is used in a "with" clause); otherwise it uses what
+// scopedOccurrences finds. The scope restriction cuts down false
 // positives for module-internal names, but class/package members and
 // file-scope declarations still search the whole workspace (see
 // sv.Index.ScopedOccurrences) -- most editors show the resulting
@@ -100,7 +108,10 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 	}
 	qualifier, hasQualifier := sv.QualifierAt(text, line, start)
 
-	locs := s.scopedOccurrences(s.tokensFor(params.TextDocument.URI, text), text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
+	locs, ok := s.semanticRenameLocations(params.TextDocument.URI, params.Position, word)
+	if !ok {
+		locs = s.scopedOccurrences(s.tokensFor(params.TextDocument.URI, text), text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
+	}
 	if len(locs) == 0 {
 		return nil, nil
 	}
@@ -110,4 +121,63 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 		changes[loc.URI] = append(changes[loc.URI], protocol.TextEdit{Range: loc.Range, NewText: params.NewName})
 	}
 	return &protocol.WorkspaceEdit{Changes: changes}, nil
+}
+
+// semanticRenameLocations answers rename from the semantic model, the same
+// resolution find-references uses, so the two agree. It is used only when
+// semanticNavigation is on and the model resolves the name, and it declines
+// (so the lexical search answers) whenever a missed or misattributed
+// reference would leave a stale name behind:
+//
+//   - a file did not parse cleanly, so the model may not hold all of its names;
+//   - the name is written in a "with" clause somewhere, where it is looked up
+//     in the object's class first (LRM 18.7) and the model's answer for it can
+//     be either symbol;
+//   - a location is not a token spelled word, so a position would be rewritten
+//     into the middle of other text.
+//
+// On top of the model's references it keeps the member selects of that name
+// the model could not resolve, and for a function or task argument the sites
+// that name it in a call (LRM 13.5), which the model does not record. Rename
+// writes to files, so it declines rather than returning a part.
+func (s *Server) semanticRenameLocations(uri string, pos protocol.Position, word string) ([]protocol.Location, bool) {
+	if !s.semanticNavigation() || s.index.HasSyntaxErrors() || s.index.HasWithClauseUse(word) {
+		return nil, false
+	}
+	line, character := int(pos.Line), int(pos.Character)
+	sem, ok := s.sem.RenameLocations(uri, line, character, word)
+	if !ok {
+		return nil, false
+	}
+	locs := toProtocolLocations(sem)
+	if s.sem.SymbolKindAt(uri, line, character) == "argument" {
+		locs = append(locs, formatLocations(s.index.NamedCallArgumentSites(word), word)...)
+	}
+	texts := map[string]string{}
+	seen := map[occKey]bool{}
+	out := locs[:0]
+	for _, l := range locs {
+		key := occKey{l.URI, int(l.Range.Start.Line), int(l.Range.Start.Character)}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if l.Range.Start.Line != l.Range.End.Line {
+			return nil, false
+		}
+		text, have := texts[l.URI]
+		if !have {
+			var found bool
+			if text, found = s.textForURI(l.URI); !found {
+				return nil, false
+			}
+			texts[l.URI] = text
+		}
+		got, start, found := sv.WordAt(text, int(l.Range.Start.Line), int(l.Range.Start.Character))
+		if !found || got != word || start != int(l.Range.Start.Character) {
+			return nil, false
+		}
+		out = append(out, l)
+	}
+	return out, true
 }

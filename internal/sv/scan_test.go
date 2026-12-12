@@ -2,6 +2,7 @@ package sv
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -304,13 +305,10 @@ endmodule
 }
 
 func TestScanDeclarationsPackageImportDoesNotMarkNextFunctionAsPrototype(t *testing.T) {
-	// Unlike this package's prior tokenizer, svparse's prototype detection
-	// is purely structural (a function/task's own grammar -- extern/
-	// virtual/pure-virtual/DPI-import -- not "what token preceded it"), so
-	// the bug class this test originally guarded against (a preceding
-	// "import" leaking across its ";") can't recur by construction. Kept
-	// as a behavioral pin, not a regression guard for that specific bug
-	// anymore.
+	// svparse's prototype detection is purely structural (a function/task's
+	// own grammar -- extern/virtual/pure-virtual/DPI-import -- not "what
+	// token preceded it"), so a preceding "import" cannot leak across its
+	// ";" and mark the next function a prototype. A behavioral pin.
 	src := `import my_pkg::*;
 function automatic void foo();
   return;
@@ -326,41 +324,42 @@ endfunction
 	}
 }
 
-func TestScanDeclarationsFunctionBodyLocalsAreNotTracked(t *testing.T) {
-	// svparse's parser is declaration-grade: a function/task body is
-	// recognized and skipped, never parsed (see svparse/parser's design
-	// doc). A typedef or variable declared inside one is therefore
-	// invisible to this package -- a known, deliberate limitation, not a
-	// bug, worth pinning explicitly now that the engine behind Scan
-	// actually parses bodies at all (sigils's own prior tokenizer never
-	// looked inside a body either, so this isn't a regression).
+// TestScanDeclarationsFunctionBodyLocals records the declarations at the head
+// of a subprogram body, parented to it (LRM 13.3, 13.4). Declarations in a
+// nested block (LRM 9.3.1) are scoped to that block and are not recorded, and
+// a prototype has no body.
+func TestScanDeclarationsFunctionBodyLocals(t *testing.T) {
 	src := `function automatic void foo();
   typedef int inner_t;
   int local_var;
+  begin
+    int block_var;
+  end
 endfunction
+extern function void proto();
 `
 	decls := ScanDeclarations("test.sv", src)
-	for _, d := range decls {
-		if d.Name == "inner_t" || d.Name == "local_var" {
-			t.Fatalf("expected function-body-local declarations to stay untracked, found %+v", d)
+	foo := findDecl(t, decls, "foo")
+	for _, name := range []string{"inner_t", "local_var"} {
+		d := findDecl(t, decls, name)
+		if d.Parent < 0 || decls[d.Parent].Name != foo.Name {
+			t.Errorf("%s must be parented to foo, got %+v", name, d)
 		}
 	}
-	findDecl(t, decls, "foo") // fails the test if not found
+	for _, d := range decls {
+		if d.Name == "block_var" {
+			t.Errorf("a nested block's local is not the subprogram's: %+v", d)
+		}
+	}
 }
 
 func TestScanDeclarationsMismatchedEndKeywordEndsTheContainerEarly(t *testing.T) {
-	// Unlike this package's prior scanner (which tracked a real container
-	// stack and skipped any end-keyword not matching the innermost open
-	// entry, so a later correct "endmodule" would still close top),
-	// svparse's parser stops a container's body at the first *any*
-	// recognized end keyword it doesn't expect, leaving it unconsumed for
-	// the caller rather than searching further for a matching one -- so
-	// top closes early, at the mismatched "endclass" on line 1, not the
-	// real "endmodule" on line 2. A deliberate, documented difference in
-	// this specific recovery edge case (a stray wrong end-keyword
-	// followed by the correct one, most likely to occur transiently
-	// mid-edit) -- not a crash, not silently wrong, just a less precise
-	// End position than the old scanner gave here.
+	// svparse's parser stops a container's body at the first *any* recognized
+	// end keyword it doesn't expect, leaving it unconsumed for the caller
+	// rather than searching further for a matching one, so top closes early,
+	// at the mismatched "endclass" on line 1, not the real "endmodule" on line
+	// 2. A stray wrong end-keyword followed by the correct one is most likely
+	// to occur transiently mid-edit, and costs only a less precise End.
 	src := `module top;
 endclass
 endmodule
@@ -637,7 +636,7 @@ func TestScanDeclarationsTypedefEnumStopsComputingAfterNonLiteralValue(t *testin
 	src := "typedef enum {A = WIDTH-1, B} t;\n"
 	decls := ScanDeclarations("test.sv", src)
 	tDecl := findDecl(t, decls, "t")
-	want := []string{"A = WIDTH-1", "B"}
+	want := []string{"A = WIDTH - 1", "B"}
 	if len(tDecl.EnumMembers()) != len(want) {
 		t.Fatalf("EnumMembers = %v, want %v", tDecl.EnumMembers(), want)
 	}
@@ -653,14 +652,11 @@ func TestScanDeclarationsTypedefEnumStopsComputingAfterNonLiteralValue(t *testin
 }
 
 func TestScanDeclarationsStandaloneEnumNoTypedefIsNotRecognized(t *testing.T) {
-	// svparse's parser only reaches struct/union/enum grammar through a
-	// typedef (see svparse/parser/typedef.go's own doc comment) --
-	// declaring a variable of an anonymous, non-typedef'd enum type
-	// directly is legal SV but out of scope there. This package's prior
-	// tokenizer did support it (a bare "enum" keyword was its own special
-	// case), so this is a real, deliberate capability difference -- pinned
-	// here as "recovers cleanly and finds what comes after", not "still
-	// extracts the members", which is no longer true.
+	// Scan indexes enum members only from a typedef: the members of an
+	// anonymous enum written directly as a variable's type (ast.Type.Inline)
+	// are not Declarations. Here the declarator is also malformed ("var" is a
+	// keyword, not a name). Pinned as "recovers cleanly and finds what comes
+	// after", with no enum members extracted.
 	src := "enum {A, B, C} var;\nmodule top; endmodule\n"
 	decls := ScanDeclarations("test.sv", src)
 
@@ -733,10 +729,9 @@ func TestOccurrencesFromTokensInternsRepeatedNames(t *testing.T) {
 }
 
 func TestOccurrencesTrackSystemTasksWithDollarPrefix(t *testing.T) {
-	// svparse's lexer (unlike this package's old ad hoc tokenizer, which
-	// didn't accept '$' as an identifier-start char) tokenizes a system
-	// task/function as one KindSystemIdent token including the '$' --
-	// occurrence tracking should record it whole, not split it.
+	// svparse's lexer tokenizes a system task/function as one KindSystemIdent
+	// token including the '$' -- occurrence tracking should record it whole,
+	// not split it.
 	text := `module top; initial $display("hi"); endmodule`
 	occs := Scan("test.sv", text, nil, nil).Occurrences
 	for _, o := range occs {
@@ -792,10 +787,9 @@ func TestScanDeclarationsTracksParameters(t *testing.T) {
 
 func TestScanDeclarationsTracksPortsAsIndependentDeclarations(t *testing.T) {
 	// Beyond the container's own Ports field (used for named-port-
-	// connection completion), each port is now also its own leaf
+	// connection completion), each port is also its own leaf
 	// KindPort Declaration, parented to the container -- so referencing a
-	// port by name from inside the module body resolves for the first
-	// time.
+	// port by name from inside the module body resolves.
 	src := "module leaf(input logic clk);\nendmodule\n"
 	decls := ScanDeclarations("test.sv", src)
 
@@ -964,8 +958,8 @@ func TestScanAttributesDiagnosticsToTheirOwnIncludedFile(t *testing.T) {
 // modport declarations, gate primitives, `defparam`, randcase inside a
 // procedural block, dangling else, covergroup/property/sequence/
 // clocking/specify/checker blocks, and “ token-paste/`" stringify in
-// macro bodies) that all used to produce parser/preprocessor errors on
-// perfectly valid SystemVerilog -- errors sigils would have published as
+// macro bodies) that a parser or preprocessor can easily reject although
+// they are perfectly valid SystemVerilog -- errors sigils would publish as
 // red-squiggle diagnostics on real, unmodified source. Each case here
 // must scan clean (zero diagnostics).
 func TestScanConstructsPreviouslyReportedSpuriousDiagnostics(t *testing.T) {
@@ -1268,8 +1262,8 @@ func TestOccurrencesRecordNoReceiverForNamedPortConnection(t *testing.T) {
 	}
 }
 
-// svparse v0.1.6 bounded its skip helpers: an unclosed "begin" used to pin
-// the block depth above zero, so the statement skip ran to end of file and
+// svparse bounds its skip helpers: an unclosed "begin" pins the block depth
+// above zero, and an unbounded statement skip would run to end of file so
 // every later declaration vanished from the index. Pinned here because the
 // symptom is entirely downstream -- the user sees modules missing from
 // goto-definition and workspace symbols, in files they never edited.
@@ -1287,8 +1281,8 @@ func TestScanKeepsDeclarationsAfterAnUnclosedBegin(t *testing.T) {
 	}
 }
 
-// A parameterized class type declaration used to be misparsed as a module
-// instantiation, so the variable had no Declaration at all.
+// A variable of a parameterized class type must not be misparsed as a module
+// instantiation, which would leave the variable with no Declaration at all.
 func TestScanRecordsParameterizedClassTypedVariable(t *testing.T) {
 	decls := ScanDeclarations("file:///a.sv", "module top;\n  my_class #(8) obj;\nendmodule\n")
 
@@ -1304,4 +1298,117 @@ func TestScanRecordsParameterizedClassTypedVariable(t *testing.T) {
 		}
 	}
 	t.Fatalf("obj was not indexed at all: %+v", decls)
+}
+
+// Generate constructs are structured nodes in svparse, but their contents
+// still belong to the enclosing module.
+func TestScanDeclarationsSeesInsideGenerateConstructs(t *testing.T) {
+	src := `module top;
+  generate
+    for (genvar i = 0; i < 2; i++) begin : g
+      if (i == 0) wire in_if; else begin : e
+        logic in_else;
+      end
+    end
+    case (1)
+      1: logic in_case;
+      default: ;
+    endcase
+  endgenerate
+endmodule
+`
+	decls := ScanDeclarations("test.sv", src)
+	top := -1
+	for i, d := range decls {
+		if d.Name == "top" {
+			top = i
+		}
+	}
+	for _, name := range []string{"in_if", "in_else", "in_case"} {
+		d := findDecl(t, decls, name)
+		if d.Parent != top {
+			t.Errorf("%s: parent %d, want the module (%d)", name, d.Parent, top)
+		}
+	}
+}
+
+func TestScanStructureListsProcessesAndGenerateConstructsInSourceOrder(t *testing.T) {
+	src := "module m #(parameter N = 2)(input clk);\n  always_ff @(posedge clk) begin end\n  if (N > 1) begin : wide\n    logic extra;\n  end else begin\n    logic narrow;\n  end\n  initial begin end\nendmodule\n"
+	var names []string
+	for _, s := range Scan("u", src, nil, nil).Structure {
+		names = append(names, s.Name)
+	}
+	if got := strings.Join(names, "|"); got != "always_ff|if (N > 1)|wide|else|initial" {
+		t.Fatalf("got %s", got)
+	}
+}
+
+func TestScanStructureSkipsIncludedContent(t *testing.T) {
+	res := Scan("u", "module m;\n  always_comb begin end\nendmodule\n", nil, nil)
+	for _, s := range res.Structure {
+		if s.Line < 0 {
+			t.Fatalf("bad line %+v", s)
+		}
+	}
+	if len(res.Structure) != 1 || res.Structure[0].Detail != "" {
+		t.Fatalf("got %+v", res.Structure)
+	}
+}
+
+// TestScanDeclarationsTypedefFromInterfacePort renders "typedef port.type_t
+// name;" with its port (LRM 25.10).
+func TestScanDeclarationsTypedefFromInterfacePort(t *testing.T) {
+	src := "interface dec_if (types_if types);\n  typedef types.id_t id_t;\nendinterface\n"
+	idT := findDecl(t, ScanDeclarations("test.sv", src), "id_t")
+	if idT.TypedefKind() != "alias" || idT.AliasType() != "types.id_t" {
+		t.Fatalf("id_t: kind %q, alias %q, want alias types.id_t", idT.TypedefKind(), idT.AliasType())
+	}
+}
+
+// TestScanDeclarationsPortAndArgumentQualifiers keeps "var" on a variable
+// port (LRM 23.2.2.3) and "const" on a "const ref" argument (LRM 13.5.2).
+func TestScanDeclarationsPortAndArgumentQualifiers(t *testing.T) {
+	src := "module leaf(output var q);\n" +
+		"  function automatic int f(const ref int a[], ref int b);\n    return 0;\n  endfunction\nendmodule\n"
+	decls := ScanDeclarations("test.sv", src)
+	for name, want := range map[string]string{"q": "output var", "a": "const ref int", "b": "ref int"} {
+		if got := findDecl(t, decls, name).Detail; got != want {
+			t.Errorf("%s detail = %q, want %q", name, got, want)
+		}
+	}
+}
+
+// TestScanDeclarationsInheritedPortDetail gives an ANSI port written with no
+// direction, kind or type those of the port before it (LRM 23.2.2.3), in
+// both its declaration and its module's port list. A non-ANSI header is left
+// alone.
+func TestScanDeclarationsInheritedPortDetail(t *testing.T) {
+	src := "module leaf(input logic [3:0] a, b, output var c, d, input bus_t e, f);\nendmodule\n" +
+		"module old(x, y);\n  input x;\n  output y;\nendmodule\n"
+	decls := ScanDeclarations("test.sv", src)
+	want := map[string]string{
+		"a": "input logic [3:0]", "b": "input logic [3:0]",
+		"c": "output var", "d": "output var",
+		"e": "input bus_t", "f": "input bus_t",
+	}
+	for name, w := range want {
+		if got := findDecl(t, decls, name).Detail; got != w {
+			t.Errorf("%s detail = %q, want %q", name, got, w)
+		}
+	}
+	if f := findDecl(t, decls, "f"); f.TypeName != "bus_t" {
+		t.Errorf("f.TypeName = %q, want bus_t", f.TypeName)
+	}
+	leaf := findDecl(t, decls, "leaf")
+	for _, p := range leaf.Ports() {
+		if p.Detail != want[p.Name] {
+			t.Errorf("leaf port %s detail = %q, want %q", p.Name, p.Detail, want[p.Name])
+		}
+	}
+	old := findDecl(t, decls, "old")
+	for _, p := range old.Ports() {
+		if p.Name == "y" && strings.HasPrefix(p.Detail, "input") {
+			t.Errorf("non-ANSI y inherited %q", p.Detail)
+		}
+	}
 }

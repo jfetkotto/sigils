@@ -233,7 +233,7 @@ func TestWatchFilesCascadesToDependentsOfAChangedInclude(t *testing.T) {
 	writeFileT(t, defsPath, "`define ENABLE_FOO\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define ENABLE_FOO\n")
 	s.index.SetFile(pathToURI(topPath), "`include \"defs.svh\"\n`ifdef ENABLE_FOO\nmodule foo_only; endmodule\n`endif\n")
 
@@ -283,7 +283,7 @@ func TestWatchFilesCascadePublishesDiagnosticsForDependent(t *testing.T) {
 	s := newTestServer()
 	var notifications threadSafeNotifications
 	s.setNotify(notifications.notify)
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define VALID_MODE\n")
 	s.index.SetFile(pathToURI(topPath), topText)
 
@@ -331,7 +331,7 @@ func TestWatchFilesCascadeReindexesOpenDependent(t *testing.T) {
 	writeFileT(t, defsPath, "`define ENABLE_FOO\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(defsPath), "`define ENABLE_FOO\n")
 	s.index.SetFile(pathToURI(topPath), topText)
 	s.docs.Open(document.URI(pathToURI(topPath)), "systemverilog", 1, topText)
@@ -405,10 +405,10 @@ func waitForWatch(t *testing.T, done <-chan bool) {
 	}
 }
 
-// Remove and Rename used to be filtered out of the event loop entirely, so
-// the only path that dropped an index entry was a filelist change. A
-// branch switch that deletes a source file usually leaves the filelist
-// alone, and the file's declarations stayed resolvable indefinitely.
+// Remove and Rename events must reach the event loop: otherwise the only
+// path that drops an index entry is a filelist change, and a branch switch
+// that deletes a source file (usually leaving the filelist alone) would leave
+// the file's declarations resolvable indefinitely.
 func TestWatchFilesDropsARemovedSourceFile(t *testing.T) {
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "leaf.sv")
@@ -497,7 +497,7 @@ func TestCascadeReindexDependentsStopsWhenCancelled(t *testing.T) {
 	writeFileT(t, dep, "`include \"hdr.svh\"\nmodule old_name;\nendmodule\n")
 
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	s.index.SetFile(pathToURI(dep), "`include \"hdr.svh\"\nmodule old_name;\nendmodule\n")
 	writeFileT(t, dep, "`include \"hdr.svh\"\nmodule new_name;\nendmodule\n")
 	changed := []string{pathToURI(hdr)}

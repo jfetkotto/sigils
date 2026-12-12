@@ -1,29 +1,30 @@
 // Package sv indexes SystemVerilog/Verilog source: declarations, their
 // nesting, and the word under a cursor. Declarations come from
-// svparse (github.com/jfetkotto/svparse) -- a real lexer, preprocessor
+// svparse (github.com/jfetkotto/svparse/v2) -- a real lexer, preprocessor
 // (macro expansion, conditional compilation, `include resolution), and
-// declaration-grade parser -- via Scan, which translates svparse's AST
+// full parser (declarations, expressions, statements, generate constructs,
+// assertions) -- via scan, which translates svparse's AST
 // into this package's own flat Declaration/Occurrence model. This package
-// itself still does no parsing of its own: it's an adapter over svparse's
+// does no parsing of its own: it's an adapter over svparse's
 // output plus the workspace-scoped index/resolution logic (Index) built on
 // top of it, the same separation svparse itself uses between its
 // token/lexer, ast/parser package pairs.
 //
-// svparse's parser is declaration-grade, not a full grammar (statement/
-// expression bodies inside a function or task are recognized and skipped,
-// never parsed) -- see Index's own doc comment for what "scope-aware"
-// means built on top of that.
+// scan collects declarations, name occurrences and outline structure; nested
+// blocks and statements are not indexed here, and ScanResult.File keeps the
+// whole tree for internal/semantic. See Index's own doc comment for what
+// "scope-aware" means for the lexical index built on top of that.
 package sv
 
 import (
 	"strconv"
 	"strings"
 
-	"github.com/jfetkotto/svparse/ast"
-	"github.com/jfetkotto/svparse/lexer"
-	"github.com/jfetkotto/svparse/parser"
-	"github.com/jfetkotto/svparse/preprocessor"
-	svtoken "github.com/jfetkotto/svparse/token"
+	"github.com/jfetkotto/svparse/v2/ast"
+	"github.com/jfetkotto/svparse/v2/lexer"
+	"github.com/jfetkotto/svparse/v2/parser"
+	"github.com/jfetkotto/svparse/v2/preprocessor"
+	svtoken "github.com/jfetkotto/svparse/v2/token"
 )
 
 // Kind is what sort of construct a Declaration is. The zero value is no
@@ -126,7 +127,7 @@ const (
 
 // Declaration is a named construct found while scanning a source file.
 // Parent is an index into the same []Declaration slice within the same
-// file's bucket (see Scan), or -1 if the declaration is at file (top)
+// file's bucket (see scan), or -1 if the declaration is at file (top)
 // scope -- including the first declaration on the far side of an
 // `include boundary, whose lexical parent lives in a different file (see
 // declarationsFromAST).
@@ -137,9 +138,9 @@ const (
 // a separate per-kind struct reached through ext and read through the
 // accessor methods below, which return the zero value for any other kind.
 // The bulk of a real workspace's declarations are ports and variables,
-// which have no such data at all, and every declaration used to carry
-// room for all of it: 352 bytes each, copied in every loop over a file's
-// declarations.
+// which have no such data at all; keeping it inline would give every
+// declaration room for all of it (352 bytes each), copied in every loop over a
+// file's declarations.
 type Declaration struct {
 	Kind Kind
 	// Prototype is true for a function/task declared with no body ("extern
@@ -181,6 +182,21 @@ type Declaration struct {
 	// just its container's list) so hovering it, wherever it's referenced,
 	// has something to show.
 	Detail string
+
+	// Access is "local" or "protected" for a class member declared so, ""
+	// otherwise (LRM 8.18). Completion leaves out a member the cursor
+	// cannot reach.
+	Access string
+
+	// ClassScope is the class of an out-of-block method definition, "C" in
+	// "function C::m", "" otherwise (LRM 8.24). Its body sees the class's
+	// local members.
+	ClassScope string
+
+	// Extends is a class's base class, by its bare name, "" for none. It is
+	// what completion follows to tell a derived class, which sees the base's
+	// protected members, from any other (LRM 8.18).
+	Extends string
 
 	// ext is one of *containerExt, *subprogramExt, *typedefExt,
 	// *enumMemberExt or *parameterExt, or nil when the declaration has no
@@ -238,7 +254,7 @@ type connectionSite struct {
 	Line, Character int
 }
 
-// Scan returns text's declarations -- bucketed by the file each one
+// scan returns text's declarations -- bucketed by the file each one
 // actually belongs to, see declarationsFromAST -- every identifier
 // occurrence in it, and every preprocessing/parsing error recorded along
 // the way, also bucketed by file (see ScanResult). Index.SetFile uses this
@@ -258,27 +274,53 @@ type connectionSite struct {
 // cross-file includes aren't relevant; a bare `include then becomes a
 // recorded (non-fatal) preprocessing error instead of pulling in content.
 //
-// initialMacros seeds object-like macros as if `defined before text's
+// opts.InitialMacros seeds object-like macros as if `defined before text's
 // first token -- the workspace's captured `+define+` entries (see
 // workspace.FilelistDiscoverer.Defines), so a company-wide flag can gate
-// an `ifdef the same way an in-source `define would. Pass nil where none
-// apply.
-func Scan(uri, text string, resolver IncludeResolver, initialMacros map[string]string) ScanResult {
+// an `ifdef the same way an in-source `define would. It is nil where none
+// apply. A file that starts from the definitions of the files before it has
+// them in opts too.
+func scan(uri, text string, resolver IncludeResolver, opts preprocessor.Options) ScanResult {
 	lexToks, _ := lexer.Lex(text) // lex errors don't block occurrence collection -- best-effort on malformed/mid-edit text
 	res := ScanResult{Occurrences: occurrencesFromSVParseTokens(lexToks)}
 
-	ppToks, ppErrs := preprocessor.PreprocessWithOptions(uri, text, resolver, preprocessor.Options{InitialMacros: initialMacros})
+	opts.KeepComments = true
+	pre := preprocessor.PreprocessDetailed(uri, text, resolver, opts)
+	ppToks, ppErrs := pre.Tokens, pre.Errors
 	f, parseErrs := parser.Parse(uri, ppToks)
+	res.Directives = directiveComments(pre.Comments)
+	res.macros, res.did = pre.Macros, effect{pre.References, pre.Written, pre.Cleared}
 
 	res.Diagnostics = diagnosticsByFile(uri, ppErrs, parseErrs)
+	if resolver != nil {
+		// Every header read in this scan gets an entry, empty if its text is
+		// clean here, so a rescan of its includer clears an error the header
+		// no longer has: a header's own scan does not report its diagnostics
+		// when a file of the unit includes it (see Index.SetFile).
+		for _, inc := range resolver.Resolved() {
+			if _, ok := res.Diagnostics[inc]; !ok {
+				res.Diagnostics[inc] = nil
+			}
+		}
+	}
 	res.Decls, res.imports, res.connections, res.links = declarationsFromAST(f)
+	res.File = f
+	res.Structure = structureFromAST(f)
+	if opts.Macros != nil {
+		relocateInherited(&res, uri, ppToks)
+	}
 	return res
 }
 
-// ScanResult is everything one Scan call produces. Every map is keyed by
+// ScanResult is everything one scan call produces. Every map is keyed by
 // the URI each entry belongs to, which for anything reached through an
 // `include is the included file rather than the one scanned.
 type ScanResult struct {
+	// macros are the definitions in force at the end of the file, and did what
+	// its preprocessing depended on and changed, when that was asked for.
+	macros *preprocessor.Macros
+	did    effect
+
 	// Decls holds each file's declarations, with Parent indices scoped to
 	// that file's own slice -- see declarationsFromAST.
 	Decls map[string][]Declaration
@@ -288,6 +330,17 @@ type ScanResult struct {
 	// Diagnostics holds each file's preprocessing and parsing errors,
 	// always with an entry (possibly empty) for the scanned file.
 	Diagnostics map[string][]Diagnostic
+	// File is the parsed tree of the scanned file, with the content of its
+	// `include d files inlined. The semantic layer (see internal/semantic)
+	// builds its compilation from these.
+	File *ast.File
+	// Structure lists the scanned file's own processes and generate
+	// constructs, for the outline.
+	Structure []Structure
+	// Directives are the comments that carry lint directives
+	// ("// svparse: disable=rule"), the only comments the semantic layer
+	// reads.
+	Directives []preprocessor.Comment
 
 	// imports, connections and links are the side channels only Index
 	// consumes: import statements (see importDecl), named instantiation
@@ -327,13 +380,6 @@ func diagnosticsByFile(uri string, ppErrs []preprocessor.Error, parseErrs []pars
 	return diags
 }
 
-// ScanDeclarations is a convenience wrapper around Scan for callers that
-// only want one file's own declarations and don't need cross-file include
-// resolution or initial macros -- mainly tests.
-func ScanDeclarations(uri, text string) []Declaration {
-	return Scan(uri, text, nil, nil).Decls[uri]
-}
-
 // declarationsFromAST walks f's declarations and buckets them by the URI
 // each one actually belongs to (ast.Position.File), not just f.Path -- a
 // declaration reached via `include is attributed to the included file's
@@ -343,7 +389,7 @@ func ScanDeclarations(uri, text string) []Declaration {
 // statements (see importDecl) are bucketed the same way, in a parallel map.
 //
 // Parent indices are always scoped to their own bucket (Declaration.Parent
-// is a same-slice index, inherited from the flat scanner this replaced).
+// is a same-slice index).
 // A declaration whose File differs from its lexical parent's -- the first
 // declaration on the far side of an `include boundary -- starts a fresh,
 // file-scoped (Parent -1) entry in its own bucket, since that flat
@@ -432,8 +478,9 @@ func recordMemberLink(links *[]memberLink, containerURI string, containerIdx int
 // local name), plus its named connections/overrides appended to
 // connBuckets[uri] as connectionSite side channels, consulted only by
 // Index's instantiation-connection scoping (find-references/rename).
-// Remaining node kinds with no useful representation in any model
-// (constraints) are still silently skipped.
+// Node kinds this index has no representation for (constraints, covergroups,
+// assertions, clocking blocks, primitives) are skipped here; internal/semantic
+// reads them from the tree.
 func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaration, impBuckets map[string][]importDecl, connBuckets map[string][]connectionSite, links *[]memberLink) {
 	switch n := d.(type) {
 	case *ast.Container:
@@ -444,13 +491,13 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Parent: parent,
 			ext:    newContainerExt(convertPorts(n.Ports), convertParams(n.Params)),
 		})
-		for _, port := range n.Ports {
+		for _, port := range inheritedPorts(n.Ports) {
 			appendDecl(buckets, uri, Declaration{
 				Kind: KindPort, Name: port.Name,
 				Line: port.Line, Character: port.Character,
 				EndLine: port.Line, EndCharacter: port.Character + UTF16Len(port.Name),
 				Parent:   idx,
-				Detail:   portDetail(port.Direction, port.Type),
+				Detail:   portDetail(port.Direction, port.Type, false, port.Var),
 				TypeName: port.Type.Name,
 			})
 		}
@@ -461,17 +508,35 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 				EndLine: param.Line, EndCharacter: param.Character + UTF16Len(param.Name),
 				Parent: idx,
 				Detail: formatType(param.Type),
-				ext:    newParameterExt(joinTokenText(param.Default)),
+				ext:    newParameterExt(exprText(param.DefaultExpr)),
 			})
 		}
 		walkDecls(n.Body, uri, idx, buckets, impBuckets, connBuckets, links)
+
+	// Generate constructs add no outline level: their contents belong to the
+	// enclosing scope.
+	case *ast.GenerateRegion:
+		walkDecls(n.Body, uri, parent, buckets, impBuckets, connBuckets, links)
+	case *ast.GenerateBlock:
+		walkDecls(n.Body, uri, parent, buckets, impBuckets, connBuckets, links)
+	case *ast.GenerateIf:
+		walkDecls([]ast.Decl{n.Then}, uri, parent, buckets, impBuckets, connBuckets, links)
+		if n.Else != nil {
+			walkDecls([]ast.Decl{n.Else}, uri, parent, buckets, impBuckets, connBuckets, links)
+		}
+	case *ast.GenerateFor:
+		walkDecls([]ast.Decl{n.Body}, uri, parent, buckets, impBuckets, connBuckets, links)
+	case *ast.GenerateCase:
+		for i := range n.Items {
+			walkDecls([]ast.Decl{n.Items[i].Body}, uri, parent, buckets, impBuckets, connBuckets, links)
+		}
 
 	case *ast.Class:
 		idx := appendDecl(buckets, uri, Declaration{
 			Kind: KindClass, Name: n.Name,
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
-			Parent: parent,
+			Parent: parent, Extends: n.Extends,
 		})
 		walkDecls(n.Body, uri, idx, buckets, impBuckets, connBuckets, links)
 
@@ -490,9 +555,11 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
 			Parent: parent, Prototype: n.Prototype,
+			Access: n.Access, ClassScope: n.Scope,
 			ext: newSubprogramExt(formatType(n.ReturnType), convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
+		walkSubprogramDecls(n.Prototype, n.Decls, uri, idx, buckets, impBuckets, connBuckets, links)
 
 	case *ast.Task:
 		idx := appendDecl(buckets, uri, Declaration{
@@ -500,9 +567,11 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
 			Parent: parent, Prototype: n.Prototype,
+			Access: n.Access, ClassScope: n.Scope,
 			ext: newSubprogramExt("", convertArgs(n.Args)),
 		})
 		appendArgDecls(buckets, uri, idx, n.Prototype, n.Args)
+		walkSubprogramDecls(n.Prototype, n.Decls, uri, idx, buckets, impBuckets, connBuckets, links)
 
 	case *ast.Typedef:
 		// Enum members are recorded parented to the typedef's OWN parent,
@@ -511,12 +580,11 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 		// name the way a class's members would be. Struct/union members
 		// get no such treatment: they're only reachable through the
 		// struct/union type itself (recorded on the Declaration below, as
-		// Fields, for hover display) -- this package still doesn't model
-		// field-access reference resolution ("instance.field"). Completion
-		// after "instance." is a lighter-weight problem than resolution,
-		// though, and IS handled -- see Declaration.TypeName and
-		// Index.StructFields -- since it only needs the receiver's own
-		// declared type, not the field reference itself.
+		// Fields, for hover display). A field access through a receiver of
+		// known type ("instance.field") is resolved by the Index (see
+		// Declaration.TypeName, Index.StructFields and
+		// Index.ScopedOccurrencesForStructField); a longer chain such as
+		// "a.b.c" is not resolved.
 		var enumLabels, enumValues []string
 		if e, ok := n.Underlying.(*ast.Enum); ok {
 			enumLabels, enumValues = enumMemberTexts(e.Members)
@@ -556,6 +624,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			Parent:   parent,
 			Detail:   formatType(n.Type),
 			TypeName: n.Type.Name,
+			Access:   n.Access,
 		})
 
 	case *ast.Parameter:
@@ -565,7 +634,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			EndLine: n.Line, EndCharacter: n.Character + UTF16Len(n.Name),
 			Parent: parent,
 			Detail: formatType(n.Type),
-			ext:    newParameterExt(joinTokenText(n.Default)),
+			ext:    newParameterExt(exprText(n.DefaultExpr)),
 		})
 
 	case *ast.Modport:
@@ -638,10 +707,34 @@ func convertPorts(ports []ast.Port) []Port {
 		return nil
 	}
 	out := make([]Port, len(ports))
-	for i, p := range ports {
-		out[i] = Port{Name: p.Name, Detail: portDetail(p.Direction, p.Type)}
+	for i, p := range inheritedPorts(ports) {
+		out[i] = Port{Name: p.Name, Detail: portDetail(p.Direction, p.Type, false, p.Var)}
 	}
 	return out
+}
+
+// inheritedPorts is ports as they apply: in an ANSI list, a port written with
+// no direction, port kind or data type takes all three from the port before
+// it, so "b" in "input logic [3:0] a, b" is "input logic [3:0]" (LRM
+// 23.2.2.3). A list with no direction or type at all is a non-ANSI header,
+// whose ports are left as they are.
+func inheritedPorts(ports []ast.Port) []ast.Port {
+	out := make([]ast.Port, len(ports))
+	for i, p := range ports {
+		if i > 0 && p.Direction == ast.DirUnspecified && !p.Var && bareType(p.Type) {
+			prev := out[i-1]
+			if prev.Direction != ast.DirUnspecified || prev.Var || !bareType(prev.Type) {
+				p.Direction, p.Var, p.Type = prev.Direction, prev.Var, prev.Type
+			}
+		}
+		out[i] = p
+	}
+	return out
+}
+
+// bareType reports whether nothing of t was written.
+func bareType(t ast.Type) bool {
+	return t.Name == "" && t.Inline == nil && len(t.PackedDims) == 0 && !t.Signed && !t.Unsigned && t.TypeRef == nil
 }
 
 // appendArgDecls records each of a function/task's arguments as its own
@@ -662,10 +755,23 @@ func appendArgDecls(buckets map[string][]Declaration, uri string, idx int, proto
 			Line: a.Line, Character: a.Character,
 			EndLine: a.Line, EndCharacter: a.Character + UTF16Len(a.Name),
 			Parent:   idx,
-			Detail:   portDetail(a.Direction, a.Type),
+			Detail:   portDetail(a.Direction, a.Type, a.Const, false),
 			TypeName: a.Type.Name,
 		})
 	}
+}
+
+// walkSubprogramDecls records the declarations at the head of a function or
+// task body, parented to the subprogram: local variables, parameters and
+// typedefs (LRM 13.3, 13.4). They are in the subprogram's scope and nowhere
+// else (LRM 6.21, 23.9). Declarations in a nested begin/fork block (LRM 9.3.1)
+// are scoped to that block, so svparse does not hoist them here and they stay
+// unindexed. A prototype has no body.
+func walkSubprogramDecls(prototype bool, decls []ast.Decl, uri string, idx int, buckets map[string][]Declaration, impBuckets map[string][]importDecl, connBuckets map[string][]connectionSite, links *[]memberLink) {
+	if prototype {
+		return
+	}
+	walkDecls(decls, uri, idx, buckets, impBuckets, connBuckets, links)
 }
 
 func convertArgs(args []ast.Arg) []Port {
@@ -674,7 +780,7 @@ func convertArgs(args []ast.Arg) []Port {
 	}
 	out := make([]Port, len(args))
 	for i, a := range args {
-		out[i] = Port{Name: a.Name, Detail: portDetail(a.Direction, a.Type)}
+		out[i] = Port{Name: a.Name, Detail: portDetail(a.Direction, a.Type, a.Const, false)}
 	}
 	return out
 }
@@ -694,26 +800,35 @@ func convertParams(params []ast.Parameter) []Port {
 		if p.IsLocal {
 			continue
 		}
-		out = append(out, Port{Name: p.Name, Detail: paramDetail(p.Type, p.Default)})
+		out = append(out, Port{Name: p.Name, Detail: paramDetail(p.Type, p.DefaultExpr)})
 	}
 	return out
 }
 
-func paramDetail(t ast.Type, def []preprocessor.Token) string {
+func paramDetail(t ast.Type, def ast.Expr) string {
 	parts := make([]string, 0, 2)
 	if typeText := formatType(t); typeText != "" {
 		parts = append(parts, typeText)
 	}
-	if len(def) > 0 {
-		parts = append(parts, "= "+joinTokenText(def))
+	if def != nil {
+		parts = append(parts, "= "+exprText(def))
 	}
 	return strings.Join(parts, " ")
 }
 
-func portDetail(dir ast.Direction, t ast.Type) string {
-	parts := make([]string, 0, 2)
+// portDetail renders a port's or argument's direction and type as written,
+// with "const" before a "const ref" argument (LRM 13.5.2) and "var" after
+// the direction of a variable port (LRM 23.2.2.3).
+func portDetail(dir ast.Direction, t ast.Type, isConst, isVar bool) string {
+	parts := make([]string, 0, 4)
+	if isConst {
+		parts = append(parts, "const")
+	}
 	if dir != ast.DirUnspecified {
 		parts = append(parts, string(dir))
+	}
+	if isVar {
+		parts = append(parts, "var")
 	}
 	if typeText := formatType(t); typeText != "" {
 		parts = append(parts, typeText)
@@ -740,8 +855,8 @@ func modportDetail(ports []ast.ModportPort) string {
 // formatType renders t as a human-readable string (e.g. "logic [7:0]",
 // "unsigned int", "my_pkg::my_type_t") for use in Port.Detail -- a
 // presentation reconstruction, not a token-for-token echo of the source
-// (dimension bounds are re-joined from their raw token spans with no
-// original whitespace preserved).
+// (dimension bounds are printed from their parsed expressions with
+// ast.ExprString, so no original whitespace is preserved).
 func formatType(t ast.Type) string {
 	var b strings.Builder
 	if t.Signed {
@@ -753,25 +868,34 @@ func formatType(t ast.Type) string {
 		b.WriteString(t.PackageQualifier)
 		b.WriteString("::")
 	}
+	if t.InterfacePort != "" {
+		b.WriteString(t.InterfacePort)
+		b.WriteString(".")
+	}
 	b.WriteString(t.Name)
 	for _, d := range t.PackedDims {
 		b.WriteString(" [")
-		b.WriteString(joinTokenText(d.Left))
-		if d.Right != nil {
+		if d.Wildcard {
+			b.WriteString("*")
+		} else {
+			b.WriteString(exprText(d.LeftExpr))
+		}
+		if d.RightExpr != nil {
 			b.WriteString(":")
-			b.WriteString(joinTokenText(d.Right))
+			b.WriteString(exprText(d.RightExpr))
 		}
 		b.WriteString("]")
 	}
 	return b.String()
 }
 
-func joinTokenText(toks []preprocessor.Token) string {
-	var b strings.Builder
-	for _, t := range toks {
-		b.WriteString(t.Text)
+// exprText renders a parsed expression as hover and completion text, "" for
+// none.
+func exprText(e ast.Expr) string {
+	if e == nil {
+		return ""
 	}
-	return b.String()
+	return ast.ExprString(e)
 }
 
 // structUnionFields converts a struct/union typedef's member list for
@@ -811,8 +935,8 @@ func enumMemberTexts(members []ast.EnumMember) (labels, values []string) {
 	known := true
 	for i, m := range members {
 		var value string
-		if len(m.Value) > 0 {
-			value = joinTokenText(m.Value)
+		if m.ValueExpr != nil {
+			value = exprText(m.ValueExpr)
 			if n, err := strconv.Atoi(value); err == nil {
 				next, known = n+1, true
 			} else {
@@ -834,9 +958,8 @@ func enumMemberTexts(members []ast.EnumMember) (labels, values []string) {
 
 // occurrencesFromSVParseTokens collects every identifier-like token
 // (KindIdent, KindKeyword, and KindSystemIdent -- e.g. "$display") as an
-// Occurrence. Keywords are included deliberately, matching this package's
-// prior tokenizer, which never distinguished them from identifiers at the
-// lexical level -- an unrestrained ScopedOccurrences query on a word like
+// Occurrence. Keywords are included deliberately, as they are not told apart
+// from identifiers at the lexical level -- an unrestrained ScopedOccurrences query on a word like
 // "module" simply won't resolve to any Declaration and so is harmless.
 // Identical identifier text within one file (a signal like "clk" might be
 // referenced hundreds of times) is interned to a single string so storing
@@ -854,8 +977,18 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		return s
 	}
 
+	// withEnd is the index of the token that closes the "with" clause being
+	// walked, or -1 outside one. Names in a randomize "with" constraint block
+	// or an array method's "with" expression are looked up in the object's
+	// class before the enclosing scope (LRM 18.7), so a bare name there is
+	// not provably the enclosing scope's declaration.
+	withEnd := -1
+
 	out := make([]Occurrence, 0, len(toks))
 	for i, t := range toks {
+		if t.Kind == svtoken.KindKeyword && t.Text == "with" && i > withEnd {
+			withEnd = withClauseEnd(toks, i+1)
+		}
 		if t.Kind != svtoken.KindIdent && t.Kind != svtoken.KindKeyword && t.Kind != svtoken.KindSystemIdent {
 			continue
 		}
@@ -867,9 +1000,17 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		// connection (".clk(sig)") records no receiver, having no
 		// identifier before its dot; a hierarchical reference
 		// ("u_inst.sig") records one, harmlessly, since it simply won't
-		// resolve to a struct type later.
-		if i >= 2 && toks[i-1].Kind == svtoken.KindDot && toks[i-2].Kind == svtoken.KindIdent {
-			occ.Receiver = intern(toks[i-2].Text)
+		// resolve to a struct type later. "this.x" and "super.x" record
+		// the keyword (LRM 8.11, 8.15). A select or call result before
+		// the dot ("a[i].x", "f().x") records ReceiverUnknown, so such a
+		// member select is never mistaken for a bare use.
+		if i >= 2 && toks[i-1].Kind == svtoken.KindDot {
+			switch prev := toks[i-2]; {
+			case prev.Kind == svtoken.KindIdent, prev.Kind == svtoken.KindKeyword && (prev.Text == "this" || prev.Text == "super"):
+				occ.Receiver = intern(prev.Text)
+			case prev.Kind == svtoken.KindRParen, prev.Kind == svtoken.KindRBrack:
+				occ.Receiver = ReceiverUnknown
+			}
 		}
 		// Occurrence.NamedArg: "(.name(" or ", .name(".
 		if i >= 2 && i+1 < len(toks) && toks[i-1].Kind == svtoken.KindDot &&
@@ -879,18 +1020,82 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 		}
 		// Occurrence.Qualifier: "pkg::name" records "pkg" the same way.
 		// "$unit::name" lexes "$unit" as a system identifier and is
-		// recorded too, so it is never mistaken for a bare use.
-		if i >= 2 && toks[i-1].Kind == svtoken.KindColonColon &&
-			(toks[i-2].Kind == svtoken.KindIdent || toks[i-2].Kind == svtoken.KindSystemIdent) {
-			occ.Qualifier = intern(toks[i-2].Text)
+		// recorded too, so it is never mistaken for a bare use, and so are
+		// "super::", "this::" and "local::" (LRM 8.15, 8.23, 18.7.1) and a
+		// parameterized class scope, "C#(8)::name", which records "C".
+		if i >= 2 && toks[i-1].Kind == svtoken.KindColonColon {
+			switch prev := toks[i-2]; {
+			case prev.Kind == svtoken.KindIdent, prev.Kind == svtoken.KindSystemIdent,
+				prev.Kind == svtoken.KindKeyword && (prev.Text == "super" || prev.Text == "this" || prev.Text == "local"):
+				occ.Qualifier = intern(prev.Text)
+			case prev.Kind == svtoken.KindRParen:
+				if c := specialisedClassAt(toks, i-2); c != "" {
+					occ.Qualifier = intern(c)
+				}
+			}
 		}
+		occ.InWith = i <= withEnd
 		out = append(out, occ)
 	}
 	return out
 }
 
+// withClauseEnd returns the index of the last token of the "with" clause whose
+// first token after the keyword is toks[from]: a parenthesised expression
+// and/or a braced constraint block, as in "randomize(v) with (a) { a < v; }".
+// It is from-1 when no group follows.
+func withClauseEnd(toks []svtoken.Token, from int) int {
+	end := from - 1
+	for from < len(toks) && (toks[from].Kind == svtoken.KindLParen || toks[from].Kind == svtoken.KindLBrace) {
+		open, closeKind := toks[from].Kind, svtoken.KindRParen
+		if open == svtoken.KindLBrace {
+			closeKind = svtoken.KindRBrace
+		}
+		depth := 0
+		j := from
+		for ; j < len(toks); j++ {
+			switch toks[j].Kind {
+			case open:
+				depth++
+			case closeKind:
+				depth--
+			}
+			if depth == 0 {
+				break
+			}
+		}
+		if j >= len(toks) {
+			return len(toks) - 1
+		}
+		end, from = j, j+1
+	}
+	return end
+}
+
+// specialisedClassAt returns the class name of "C#(...)" whose closing
+// parenthesis is toks[rparen], or "" when the group is not a parameter value
+// list.
+func specialisedClassAt(toks []svtoken.Token, rparen int) string {
+	depth := 0
+	for j := rparen; j >= 0; j-- {
+		switch toks[j].Kind {
+		case svtoken.KindRParen:
+			depth++
+		case svtoken.KindLParen:
+			depth--
+		}
+		if depth == 0 {
+			if j >= 2 && toks[j-1].Kind == svtoken.KindHash && toks[j-2].Kind == svtoken.KindIdent {
+				return toks[j-2].Text
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
 // isIdentChar defers to svparse/token rather than defining a rule of its
-// own. It used to use unicode.IsLetter/IsDigit, a looser approximation than
+// own. unicode.IsLetter/IsDigit would be a looser approximation than
 // the ASCII-only production svparse's lexer actually implements (LRM Annex
 // A: [a-zA-Z_][a-zA-Z0-9_$]*), and the two disagreeing is not a cosmetic
 // difference: it decides what word the cursor sits on, and
@@ -915,13 +1120,25 @@ func IsIdentifier(name string) bool {
 }
 
 // IsKeyword reports whether name is one of SystemVerilog's reserved words
-// (IEEE 1800-2017 Annex B.6). Exposed here (wrapping svparse/token's own
-// Keywords map, the same pattern UTF16Len already uses for svparse/token's
-// UTF16Len) so lspserver can guard against renaming a keyword occurrence
-// without importing svparse directly -- ScopedOccurrences deliberately
+// (IEEE 1800-2023 Annex B). It wraps svparse/token's own Keywords map
+// (the same pattern UTF16Len uses) so there is one keyword table, and
+// lspserver guards against renaming a keyword occurrence with it --
+// ScopedOccurrences deliberately
 // includes keyword tokens (see occurrencesFromSVParseTokens), so a rename
 // request positioned on one would otherwise happily rewrite every
 // occurrence of, say, "module" in the workspace.
 func IsKeyword(name string) bool {
 	return svtoken.Keywords[name]
+}
+
+// directiveComments keeps the comments that can be lint directives, so the
+// index does not hold every comment of the workspace for the few that matter.
+func directiveComments(all []preprocessor.Comment) []preprocessor.Comment {
+	var out []preprocessor.Comment
+	for _, c := range all {
+		if strings.Contains(c.Text, "svparse:") {
+			out = append(out, c)
+		}
+	}
+	return out
 }

@@ -7,7 +7,8 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/jfetkotto/svparse/lexer"
+	"github.com/jfetkotto/svparse/v2/ast"
+	"github.com/jfetkotto/svparse/v2/preprocessor"
 )
 
 // Location is a declaration's position, independent of any LSP protocol
@@ -67,10 +68,17 @@ type Occurrence struct {
 	// ", .Name(": the shape of a named port connection or of a named
 	// argument in a function/task call, which the index can't otherwise
 	// tell apart from an ordinary use once the text is gone.
-	NamedArg  bool
+	NamedArg bool
+	// InWith is set for an identifier inside a "with" clause, whose names are
+	// looked up in the object's class first (LRM 18.7).
+	InWith    bool
 	Line      int
 	Character int
 }
+
+// ReceiverUnknown is the Receiver of a member select whose left side is not a
+// plain name: "a[i].x" or "f().x".
+const ReceiverUnknown = "."
 
 // occurrence is how the index stores an Occurrence: occByName is keyed by
 // the name, so the name itself isn't repeated, and Receiver, Qualifier and
@@ -91,6 +99,7 @@ const (
 	occReceiver
 	occQualifier
 	occNamedArg
+	occWith // a plain identifier inside a "with" clause
 )
 
 func (o Occurrence) stored() occurrence {
@@ -102,6 +111,8 @@ func (o Occurrence) stored() occurrence {
 		s.kind, s.prefix = occQualifier, o.Qualifier
 	case o.NamedArg:
 		s.kind = occNamedArg
+	case o.InWith:
+		s.kind = occWith
 	}
 	return s
 }
@@ -121,6 +132,10 @@ func (o occurrence) qualifier() string {
 	}
 	return ""
 }
+
+// inWith is Occurrence.InWith for an occurrence with no receiver, qualifier or
+// named-argument shape.
+func (o occurrence) inWith() bool { return o.kind == occWith }
 
 // namedArg is Occurrence.NamedArg.
 func (o occurrence) namedArg() bool { return o.kind == occNamedArg }
@@ -150,10 +165,12 @@ type ownedLink struct {
 // "Scope-aware" here does not mean full LRM-compliant elaboration -- see
 // resolveRefsLocked's own doc comment for the precise, ordered resolution
 // steps (qualified lookup, scope-chain walk, this file's own `include d
-// files, then a Kind-restricted global fallback).
+// files, then a Kind-restricted global fallback). With the semanticNavigation
+// setting, internal/semantic answers definition, references and rename from
+// svparse's semantic model first and this index is the fallback.
 //
 // Beyond declarations, Index also tracks every identifier *occurrence*
-// (see Occurrence, occByName below), built by the same Scan call
+// (see Occurrence, occByName below), built by the same scan call
 // SetFile already makes for declarations -- so references/rename/
 // documentHighlight can query pre-built data instead of re-reading a
 // file from disk and re-tokenizing it on every request. This trades
@@ -173,6 +190,11 @@ type ownedLink struct {
 // every "clk" in the workspace -- per edit, per hot name.
 type Index struct {
 	mu sync.RWMutex
+	// unit is the compilation unit whose files share macros, or nil; onStale
+	// and propagating belong with it (see unit.go).
+	unit        *unit
+	onStale     func()
+	propagating sync.Mutex
 	// files[uri] holds uri's declarations, along with the per-file lookups
 	// resolution uses (see fileDecls).
 	files  map[string]*fileDecls
@@ -200,9 +222,9 @@ type Index struct {
 	dependsOn map[string][]string
 
 	// dependedOnBy is dependsOn inverted: which files `include each URI.
-	// Dependents used to answer that by scanning the whole graph, and the
+	// Without it Dependents would have to scan the whole graph, and the
 	// watcher calls it once per changed file, so saving one widely
-	// included header walked every file's (already transitive, so long)
+	// included header would walk every file's (transitive, so long)
 	// dependency slice.
 	dependedOnBy map[string]map[string]bool
 
@@ -211,7 +233,7 @@ type Index struct {
 	errByURI map[string][]Diagnostic
 
 	// importsByURI[uri] holds every import statement in uri, attributed
-	// and Parent-scoped exactly like files' declarations (see Scan) --
+	// and Parent-scoped exactly like files' declarations (see scan) --
 	// consulted only by lookupInImportsRefsLocked, never by name lookup,
 	// completion, or hover directly (an import doesn't declare a name of
 	// its own -- see importDecl's doc comment).
@@ -224,8 +246,8 @@ type Index struct {
 	// are consulted only for find-references/rename scoping, never by name
 	// lookup, completion or hover (a connection doesn't declare a name).
 	//
-	// connectionOccurrencesLocked used to iterate every named connection in
-	// the workspace, and it runs from
+	// Without them connectionOccurrencesLocked would iterate every named
+	// connection in the workspace, and it runs from
 	// ScopedOccurrences whenever the resolved declaration is a port or
 	// parameter -- so on essentially every documentHighlight inside a
 	// module body. A design with 5,000 instantiations averaging 20 named
@@ -274,6 +296,28 @@ type Index struct {
 	// initialMacros seeds every SetFile call's preprocessing -- see
 	// SetInitialMacros.
 	initialMacros map[string]string
+	// scopes holds the files that are scanned under macros and include
+	// directories of their own, and the reference files -- see FileScope.
+	scopes map[string]FileScope
+
+	// asts[uri] is the parse tree of uri's own last scan, kept so the
+	// semantic layer can analyse the workspace without parsing it a second
+	// time. astGen counts changes to the set, so a consumer can tell when
+	// what it built from an earlier ASTs() snapshot is stale.
+	asts   map[string]*ast.File
+	astGen uint64
+	// directives[uri] are the lint directive comments of uri's last scan.
+	directives map[string][]preprocessor.Comment
+	// structure[uri] is uri's own processes and generate constructs.
+	structure map[string][]Structure
+}
+
+// FileStructure returns the processes and generate constructs of uri, in
+// source order. The slice is shared and must not be modified.
+func (ix *Index) FileStructure(uri string) []Structure {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.structure[uri]
 }
 
 // NewIndex returns an empty Index.
@@ -296,7 +340,86 @@ func NewIndex() *Index {
 		contributorsOf:     make(map[string]map[string]bool),
 		membersOf:          make(map[declRef][]ownedLink),
 		containerOf:        make(map[string][]ownedLink),
+		asts:               make(map[string]*ast.File),
+		directives:         make(map[string][]preprocessor.Comment),
+		structure:          make(map[string][]Structure),
 	}
+}
+
+// Snapshot is the parse trees and lint directive comments of the workspace at
+// one generation.
+type Snapshot struct {
+	Files      []*ast.File
+	Directives []preprocessor.Comment
+	Generation uint64
+	// Included maps the path of each file another file includes to the files
+	// that include it (leaving out those that are themselves included). Its
+	// text is already in their trees (LRM 22.4), so it is analysed there, in the
+	// scope it is written in.
+	Included map[string][]string
+}
+
+// Snapshot returns the trees (in URI order) and directive comments of every
+// scanned file. They are shared with the index and must not be modified.
+func (ix *Index) Snapshot() Snapshot {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	uris := make([]string, 0, len(ix.asts))
+	for uri := range ix.asts {
+		if !ix.scopes[uri].Reference {
+			uris = append(uris, uri)
+		}
+	}
+	slices.Sort(uris)
+	snap := Snapshot{Files: make([]*ast.File, len(uris)), Generation: ix.astGen}
+	for i, uri := range uris {
+		snap.Files[i] = ix.asts[uri]
+		snap.Directives = append(snap.Directives, ix.directives[uri]...)
+	}
+	snap.Included = ix.includedLocked()
+	return snap
+}
+
+// includedLocked maps each scanned file that some scanned file includes to the
+// includers that are not themselves included (the files whose trees hold its
+// text). A file with no such includer, as in a cycle of includes with no root,
+// is not in the map and is analysed as a file of its own.
+func (ix *Index) includedLocked() map[string][]string {
+	// A reference file is not part of the design, so what it includes is not
+	// "included" on its account.
+	scanned := func(uri string) bool {
+		_, ok := ix.asts[uri]
+		return ok && !ix.scopes[uri].Reference
+	}
+	included := func(uri string) bool {
+		for o := range ix.dependedOnBy[uri] {
+			if scanned(o) && o != uri {
+				return true
+			}
+		}
+		return false
+	}
+	out := map[string][]string{}
+	for uri := range ix.dependedOnBy {
+		if !scanned(uri) {
+			continue
+		}
+		for o := range ix.dependedOnBy[uri] {
+			if scanned(o) && o != uri && !included(o) {
+				out[uri] = append(out[uri], o)
+			}
+		}
+		slices.Sort(out[uri])
+	}
+	return out
+}
+
+// ASTGeneration is the generation ASTs would return, without building the
+// list.
+func (ix *Index) ASTGeneration() uint64 {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.astGen
 }
 
 // Diagnostics returns every preprocessing/parsing problem recorded during
@@ -305,6 +428,45 @@ func (ix *Index) Diagnostics(uri string) []Diagnostic {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	return slices.Clone(ix.errByURI[uri])
+}
+
+// NamedCallArgumentSites returns every "(.name(" or ", .name(" site that is not
+// a port or parameter connection: where a call may name a function or task
+// argument (LRM 13.5), which the semantic model does not record.
+func (ix *Index) NamedCallArgumentSites(name string) []Location {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.namedArgOccurrencesLocked("", &Declaration{}, name, "")
+}
+
+// HasWithClauseUse reports whether name is written inside a "with" clause
+// anywhere in the workspace, where it is looked up in the object's class
+// before the enclosing scope (LRM 18.7).
+func (ix *Index) HasWithClauseUse(name string) bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for _, occs := range ix.occByName[name] {
+		for _, occ := range occs {
+			if occ.inWith() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// HasSyntaxErrors reports whether any indexed file had a preprocessing or
+// parsing problem in its last scan. A file that did not parse cleanly may be
+// missing names from the tree the semantic model sees.
+func (ix *Index) HasSyntaxErrors() bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	for _, errs := range ix.errByURI {
+		if len(errs) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // SetIncludeResolverFactory configures how SetFile resolves `include
@@ -320,7 +482,7 @@ func (ix *Index) SetIncludeResolverFactory(factory ResolverFactory) {
 	ix.resolverFactory = factory
 }
 
-// SetInitialMacros configures the object-like macros (see Scan's doc
+// SetInitialMacros configures the object-like macros (see scan's doc
 // comment) seeded into every subsequent SetFile call's preprocessing --
 // the workspace's captured `+define+` entries. A nil map (the default)
 // means no macros are seeded beyond whatever each file `defines itself.
@@ -330,15 +492,59 @@ func (ix *Index) SetInitialMacros(macros map[string]string) {
 	ix.initialMacros = macros
 }
 
-// SetFile rescans text for declarations and occurrences, replacing uri's
-// prior entries in all three, and returns every URI touched (own key set
+// FileScope is how one file is scanned when it is not part of the configured
+// design view: the object-like macros and include resolver of the build it
+// belongs to, and whether it is a reference file.
+//
+// A reference file is read so the names it declares resolve (goto-definition,
+// hover, completion), but it is left out of Snapshot, so the semantic model,
+// diagnostics, lint and elaboration never see it and its macros cannot change
+// how the files of the design are read. A declaration of the same name in the
+// design wins over a reference file's (see resolveRefsLocked).
+type FileScope struct {
+	Macros         map[string]string
+	IncludeFactory ResolverFactory
+	Reference      bool
+}
+
+// SetFileScope scans uri from now on under scope, until ClearFileScopes.
+func (ix *Index) SetFileScope(uri string, scope FileScope) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	if ix.scopes == nil {
+		ix.scopes = map[string]FileScope{}
+	}
+	ix.scopes[uri] = scope
+}
+
+// ClearFileScopes forgets every SetFileScope, before the workspace is
+// discovered again.
+func (ix *Index) ClearFileScopes() {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.scopes = nil
+}
+
+// IsReference reports whether uri is a reference file (see FileScope).
+func (ix *Index) IsReference(uri string) bool {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	return ix.scopes[uri].Reference
+}
+
+// SetFile rescans text and replaces uri's entries: declarations, occurrences,
+// diagnostics, the parse tree, the outline structure, lint suppression
+// directives, imports, instantiation connections, member links and the
+// dependency-graph entry. It bumps the tree generation for a design file,
+// handles the shared unit's macros and file scope, and may call onStale. It
+// returns every URI touched (own key set
 // of both declsByURI and diagsByURI -- they can differ, e.g. an `include d
 // file that's entirely malformed has diagnostics but no declarations),
 // which the caller uses to know which URIs need textDocument/
 // publishDiagnostics republished.
 //
 // A declaration or diagnostic reached via `include may belong to a
-// different file than uri (see Scan/declarationsFromAST) -- that file's
+// different file than uri (see scan/declarationsFromAST) -- that file's
 // own bucket is replaced too, but its occurrences and dependency-graph
 // entry are left alone; those only ever come from that file's own direct
 // SetFile call, if one happens (see internal/lspserver's watch/rebuild
@@ -348,14 +554,46 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	ix.mu.RLock()
 	factory := ix.resolverFactory
 	macros := ix.initialMacros
+	scope, scoped := ix.scopes[uri]
 	ix.mu.RUnlock()
+	if scoped {
+		factory, macros = scope.IncludeFactory, scope.Macros
+	}
 
 	var resolver IncludeResolver
-	if factory != nil {
-		resolver = factory()
+	opts := preprocessor.Options{InitialMacros: macros}
+	var res ScanResult
+	// inPlace is set for a header that a file of the unit includes: that
+	// file's scan reads the header where it is written, which is the only
+	// place a header of statements or a piece of a port list parses, so it
+	// alone gives the header (and what it includes) diagnostics.
+	inPlace := false
+	for {
+		ix.mu.RLock()
+		start, header, inUnit := ix.unitStartLocked(uri)
+		ix.mu.RUnlock()
+		inPlace = header && inUnit && !scoped
+		if inUnit && !scoped {
+			opts.Macros, opts.RecordReferences = start, true
+			if header {
+				opts.Macros = start.WithoutFile(uri)
+			}
+		}
+		if factory != nil {
+			resolver = factory()
+		}
+		res = scan(uri, text, resolver, opts)
+		ix.mu.RLock()
+		now, _, _ := ix.unitStartLocked(uri)
+		ix.mu.RUnlock()
+		if !inUnit || now == start {
+			break // else a propagation moved the start while this scan ran
+		}
 	}
-	res := Scan(uri, text, resolver, macros)
 	declsByURI, occs, diagsByURI := res.Decls, res.Occurrences, res.Diagnostics
+	if inPlace {
+		diagsByURI = nil
+	}
 	importsByURI, connsByURI, memberLinks := res.imports, res.connections, res.links
 
 	// Group occurrences by name outside the lock; occurrencesFromSVParseTokens
@@ -365,9 +603,36 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 		perName[o.Name] = append(perName[o.Name], o.stored())
 	}
 
+	var includes []string
+	if resolver != nil {
+		includes = resolver.Resolved()
+	}
+	stale := false
+	var onStale func()
+	defer func() { // after the lock is released
+		if stale && onStale != nil {
+			onStale()
+		}
+	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	onStale = ix.onStale
+	if !scoped {
+		stale = ix.leaveLocked(uri, res.macros, res.did, includes)
+	}
 
+	if res.File != nil {
+		ix.asts[uri] = res.File
+		ix.structure[uri] = res.Structure
+		if len(res.Directives) > 0 {
+			ix.directives[uri] = res.Directives
+		} else {
+			delete(ix.directives, uri)
+		}
+		if !ix.scopes[uri].Reference {
+			ix.astGen++
+		}
+	}
 	touched := make(map[string]bool, len(declsByURI)+len(diagsByURI))
 	for fileURI, decls := range declsByURI {
 		touched[fileURI] = true
@@ -592,8 +857,16 @@ func (ix *Index) IncludesOf(uri string) []string {
 // SetFile's return value, those need republishing so their diagnostics
 // clear.
 func (ix *Index) RemoveFile(uri string) []string {
+	stale := false
+	var onStale func()
+	defer func() {
+		if stale && onStale != nil {
+			onStale()
+		}
+	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	stale, onStale = ix.forgetMacrosLocked(uri), ix.onStale
 	cleared := ix.removeLocked(uri)
 	ix.syncNamesLocked()
 	return append(cleared, uri)
@@ -619,6 +892,12 @@ func (ix *Index) removeLocked(uri string) []string {
 		}
 	}
 	ix.clearScanBucketsLocked(uri)
+	if _, ok := ix.asts[uri]; ok {
+		delete(ix.asts, uri)
+		delete(ix.structure, uri)
+		delete(ix.directives, uri)
+		ix.astGen++
+	}
 	ix.removeOccurrencesLocked(uri)
 	ix.recordMemberLinksLocked(uri, nil)
 	ix.recordDependenciesLocked(uri, nil)
@@ -640,7 +919,7 @@ func (ix *Index) clearScanBucketsLocked(uri string) {
 // removeDeclarationsLocked drops uri's declaration entries only, leaving
 // its occurrences and dependency-graph entry untouched -- used when
 // rewriting just the declaration bucket for a file discovered as a side
-// effect of scanning a different file's `include (see Scan/SetFile),
+// effect of scanning a different file's `include (see scan/SetFile),
 // which has no occurrences or dependency data of its own to touch here.
 func (ix *Index) removeDeclarationsLocked(uri string) {
 	// A file typically declares the same name only once, but prototypes
@@ -786,10 +1065,10 @@ func (ix *Index) Lookup(name string) ([]Location, bool) {
 // virtual/DPI-import, no body -- see Declaration.Prototype), this also
 // looks globally for a same-name, same-kind declaration that does have a
 // body, and prefers that: "definition" should mean the real body when one
-// is known, even though our lexical scanner doesn't track the
-// class-qualified cross-reference between an extern prototype and its
-// out-of-line "function Class::method(...); ... endfunction" body -- it
-// only recognizes the prototype and the body as two same-named entries.
+// is known. The prototype and its out-of-line
+// "function Class::method(...); ... endfunction" body are two same-named
+// entries here; they are not linked through Declaration.ClassScope, so this
+// search is by name and kind.
 func (ix *Index) FindDefinition(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]Location, bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -935,9 +1214,9 @@ func appendUniqueRefs(out []declRef, refs ...declRef) []declRef {
 // firstDeclLocked returns the deterministically-first declaration named
 // name that keep accepts -- lowest (URI, line, character), not whichever
 // the scan happened to index first. Shared by every "look this name up and
-// take one" accessor (Ports, Params, Typedef, structTypedefLocked), which
-// each used to stop at byName's first match and so answered differently
-// depending on the order files were indexed in. See primaryRefLocked.
+// take one" accessor (Ports, Params, Typedef, structTypedefLocked), so none of
+// them stops at byName's first match and answers differently depending on
+// the order files were indexed in. See primaryRefLocked.
 func (ix *Index) firstDeclLocked(name string, keep func(*Declaration) bool) (declRef, *Declaration, bool) {
 	var matches []declRef
 	for _, r := range ix.byName[name] {
@@ -1031,6 +1310,21 @@ func (ix *Index) primaryRefLocked(refs []declRef) declRef {
 //     task/typedef match outside of 4/5 would usually be wrong without a
 //     real elaborator to confirm reachability.
 func (ix *Index) resolveRefsLocked(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]declRef, bool) {
+	refs, ok := ix.resolveAnyRefsLocked(uri, line, character, word, qualifier, hasQualifier)
+	if !ok || len(ix.scopes) == 0 {
+		return refs, ok
+	}
+	// A reference file only fills gaps: where the design declares the name
+	// too, its declaration is the answer.
+	if design := slices.DeleteFunc(slices.Clone(refs), func(r declRef) bool { return ix.scopes[r.uri].Reference }); len(design) > 0 {
+		return design, true
+	}
+	return refs, true
+}
+
+// resolveAnyRefsLocked is resolveRefsLocked before reference files are
+// ranked behind the design's own declarations.
+func (ix *Index) resolveAnyRefsLocked(uri string, line, character int, word, qualifier string, hasQualifier bool) ([]declRef, bool) {
 	if hasQualifier {
 		return ix.lookupQualifiedRefsLocked(qualifier, word)
 	}
@@ -1072,8 +1366,7 @@ func (ix *Index) resolveRefsLocked(uri string, line, character int, word, qualif
 // character) in uri: a file-scope import (Parent == -1) is visible
 // everywhere in the file -- approximating SV's real compilation-unit
 // ($unit) import scoping, since this index has no cross-file compilation-
-// unit model (see the package doc comment on "declaration-grade, not full
-// elaboration"). A container-scoped import (a header or body import
+// unit model (see Index's doc comment on what "scope-aware" means). A container-scoped import (a header or body import
 // inside a module/interface/program/class/package) is visible within that
 // container and its descendants only -- checked by walking (line,
 // character)'s own container-ancestor chain, the same chain
@@ -1090,9 +1383,9 @@ func (ix *Index) importVisibleAtLocked(imp importDecl, ancestors map[int]bool) b
 //
 // Computed once per request rather than per import: the container search
 // and the chain walk are the same for every import statement in the file,
-// and importVisibleAtLocked used to redo both for each one. A UVM-style
-// file with 30 imports did that work 30 times over for one identical
-// answer.
+// and redoing both for each one in importVisibleAtLocked would make a
+// UVM-style file with 30 imports do that work 30 times over for one
+// identical answer.
 func (ix *Index) ancestorScopesLocked(uri string, line, character int) map[int]bool {
 	f := ix.fileLocked(uri)
 	out := make(map[int]bool)
@@ -1440,18 +1733,6 @@ func (ix *Index) Typedef(name string) (Declaration, bool) {
 	return *d, true
 }
 
-// Occurrences returns every identifier occurrence of name across the
-// whole index, unrestricted -- see Index's doc comment for why this is
-// pre-built rather than scanned at request time. ScopedOccurrences is
-// almost always the better choice when resolving a reference at a
-// specific position; this is the unrestricted building block it falls
-// back to when it can't confirm a scope-restriction is safe.
-func (ix *Index) Occurrences(name string) []Location {
-	ix.mu.RLock()
-	defer ix.mu.RUnlock()
-	return ix.occurrencesLocked(name)
-}
-
 // OccurrencesInFile is ScopedOccurrences restricted to one file, for
 // document highlight -- a within-document visual aid that discards
 // everything outside the current file anyway.
@@ -1491,14 +1772,63 @@ func (ix *Index) OccurrencesInFile(uri string, line, character int, word, qualif
 	}
 
 	var out []Location
+	locals := ix.subprogramLocalsLocked(container, uri, word)
 	for _, occ := range ix.occByName[word][uri] {
 		if !posWithinBounds(int(occ.line), int(occ.character), container.Line, container.Character, container.EndLine, container.EndCharacter) {
+			continue
+		}
+		if locals.hide(occ) {
 			continue
 		}
 		out = append(out, Location{URI: uri, Line: int(occ.line), Character: int(occ.character)})
 	}
 	out = append(out, ix.connectionOccurrencesInFileLocked(ref.uri, d, word, uri)...)
 	return append(out, ix.namedArgOccurrencesInFileLocked(ref.uri, d, container, word, uri)...)
+}
+
+// subprogramLocals are the locals and arguments of one name declared in the
+// functions and tasks of a file, for the container-wide searches below. Inside
+// a subprogram a use of the name denotes the local (the innermost scope wins,
+// LRM 23.9), not the container's member, once the local is declared. A use
+// before the declaration is kept: it is not provably the local.
+type subprogramLocals []struct{ decl, sub *Declaration }
+
+// subprogramLocalsLocked lists the locals of name in uri when the search is
+// over a container that is not itself a subprogram.
+func (ix *Index) subprogramLocalsLocked(container *Declaration, uri, name string) subprogramLocals {
+	if container.Kind == KindFunction || container.Kind == KindTask {
+		return nil
+	}
+	var out subprogramLocals
+	decls := ix.fileLocked(uri).decls
+	for _, r := range ix.byName[name] {
+		if r.uri != uri {
+			continue
+		}
+		d := &decls[r.idx]
+		switch d.Kind {
+		case KindVariable, KindParameter, KindArgument, KindTypedef:
+		default:
+			continue
+		}
+		if d.Parent < 0 {
+			continue
+		}
+		if sub := &decls[d.Parent]; sub.Kind == KindFunction || sub.Kind == KindTask {
+			out = append(out, struct{ decl, sub *Declaration }{d, sub})
+		}
+	}
+	return out
+}
+
+func (l subprogramLocals) hide(occ occurrence) bool {
+	for _, e := range l {
+		if posWithinBounds(int(occ.line), int(occ.character), e.sub.Line, e.sub.Character, e.sub.EndLine, e.sub.EndCharacter) &&
+			(int(occ.line) > e.decl.Line || int(occ.line) == e.decl.Line && int(occ.character) >= e.decl.Character) {
+			return true
+		}
+	}
+	return false
 }
 
 func (ix *Index) namedArgOccurrencesInFileLocked(subURI string, d, sub *Declaration, word, uri string) []Location {
@@ -1586,18 +1916,16 @@ func (ix *Index) occurrencesLocked(name string) []Location {
 //     restricted to that subprogram's span, UNION every "(.name(" site
 //     elsewhere that isn't a port connection, since a call may name the
 //     argument (see namedArgOccurrencesLocked).
-//   - If it resolves to a package member or a file-scope declaration,
-//     the search stays workspace-wide (either can be referenced from
-//     another file, via pkg::name/import or `include/$unit) but
+//   - If it resolves to a function/task local, the search is restricted to
+//     that subprogram's span (LRM 13.3, 23.9).
+//   - If it resolves to a package member, a class member or a file-scope
+//     declaration, the search stays workspace-wide (each can be
+//     referenced from another file: pkg::name or an import, Class::name,
+//     a handle, an inherited bare name, `include or $unit) but
 //     occurrences that provably cannot denote it are dropped (see
 //     filteredOccurrencesLocked): a blacklist, so anything ambiguous
 //     is kept.
-//   - Otherwise (a class member) the search stays workspace-wide,
-//     because such a symbol might legitimately be referenced from another
-//     file via a Class::name qualifier, an inherited bare name or a
-//     handle -- and this lexical index can't tell those cases apart from
-//     "just doesn't happen elsewhere", so it doesn't risk silently
-//     dropping a real reference.
+//   - Otherwise the search stays workspace-wide.
 func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualifier string, hasQualifier bool) []Location {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
@@ -1619,6 +1947,7 @@ func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualif
 
 	var out []Location
 	conn := ix.connectionPositionsLocked(word, ref.uri)
+	locals := ix.subprogramLocalsLocked(container, ref.uri, word)
 	for _, occ := range ix.occByName[word][ref.uri] {
 		if !posWithinBounds(int(occ.line), int(occ.character), container.Line, container.Character, container.EndLine, container.EndCharacter) {
 			continue
@@ -1627,6 +1956,9 @@ func (ix *Index) ScopedOccurrences(uri string, line, character int, word, qualif
 		// port/parameter, not this declaration; connectionOccurrencesLocked
 		// re-adds the ones that really target it.
 		if conn[[2]int{int(occ.line), int(occ.character)}] {
+			continue
+		}
+		if locals.hide(occ) {
 			continue
 		}
 		out = append(out, Location{URI: ref.uri, Line: int(occ.line), Character: int(occ.character)})
@@ -1698,7 +2030,11 @@ func (ix *Index) filtersUnrelatedLocked(ref declRef, d *Declaration) bool {
 	if IsGloballyReferenceable(d.Kind) {
 		return false
 	}
-	return d.Parent == -1 || ix.fileLocked(ref.uri).decls[d.Parent].Kind == KindPackage
+	if d.Parent == -1 {
+		return true
+	}
+	k := ix.fileLocked(ref.uri).decls[d.Parent].Kind
+	return k == KindPackage || k == KindClass
 }
 
 // filteredOccurrencesLocked returns the workspace-wide occurrences of
@@ -1771,6 +2107,12 @@ type occurrenceFilter struct {
 	// qualMemo[q] caches qualifiedElsewhere(q).
 	qualMemo map[string]bool
 
+	// class is the target's class when it is a class member ("" otherwise),
+	// with the member's kind: a class member is reached by more routes than a
+	// package member, so several rules differ (see keep and shadowed).
+	class       string
+	classMember Kind
+
 	qURI          string
 	qLine, qChar  int
 	declURI       string
@@ -1793,6 +2135,11 @@ func (ix *Index) newOccurrenceFilterLocked(name string, refs []declRef, primary 
 		declLine:      d.Line,
 		declCharacter: d.Character,
 	}
+	if d.Parent != -1 {
+		if p := &ix.fileLocked(primary.uri).decls[d.Parent]; p.Kind == KindClass {
+			f.class, f.classMember = p.Name, d.Kind
+		}
+	}
 	for _, r := range refs {
 		f.targets[r] = true
 	}
@@ -1811,8 +2158,15 @@ func (f *occurrenceFilter) keep(uri string, occ occurrence, conn map[[2]int]bool
 	if f.isAnchor(uri, occ) {
 		return true
 	}
-	if conn[[2]int{int(occ.line), int(occ.character)}] {
+	// A named connection site names the port or parameter of the instantiated
+	// module (LRM 23.3.2), never a class member. A parameterized class's
+	// "C#(.P(1))" does name a class parameter (LRM 8.25), so it stays when the
+	// target is one.
+	if conn[[2]int{int(occ.line), int(occ.character)}] && !(f.class != "" && f.classMember == KindParameter) {
 		return false
+	}
+	if f.class != "" {
+		return f.keepClassMember(uri, occ)
 	}
 	if occ.receiver() != "" {
 		return false
@@ -1821,6 +2175,40 @@ func (f *occurrenceFilter) keep(uri string, occ occurrence, conn map[[2]int]bool
 		return !f.qualifiedElsewhere(occ.qualifier())
 	}
 	return !f.shadowed(uri, occ)
+}
+
+// keepClassMember is keep for a class member target (LRM 8.5). A member
+// select is kept: "h.x" and "this.x" (LRM 8.11) reach it through an object
+// whose class is not known here. A scope-resolved use is dropped only when
+// the scope is the compilation unit or a package, which hold no class members
+// (LRM 8.23, 26.4): "C::x", "Derived::x" and "super::x" stay. A bare use is
+// dropped only when a local declaration provably hides the member (see
+// shadowed).
+func (f *occurrenceFilter) keepClassMember(uri string, occ occurrence) bool {
+	if occ.receiver() != "" {
+		return true
+	}
+	if q := occ.qualifier(); q != "" {
+		return !f.packageOnly(q)
+	}
+	return !f.shadowed(uri, occ)
+}
+
+// packageOnly reports whether q names the compilation unit or only packages.
+func (f *occurrenceFilter) packageOnly(q string) bool {
+	if q == "$unit" {
+		return true
+	}
+	refs := f.ix.byName[q]
+	if len(refs) == 0 {
+		return false
+	}
+	for _, r := range refs {
+		if f.ix.fileLocked(r.uri).decls[r.idx].Kind != KindPackage {
+			return false
+		}
+	}
+	return true
 }
 
 // isAnchor reports whether occ is the query position or the target's own
@@ -1866,6 +2254,11 @@ func (f *occurrenceFilter) shadowed(uri string, occ occurrence) bool {
 	if len(cands) == 0 {
 		return false
 	}
+	if f.class != "" && occ.inWith() {
+		// A name in a "with" clause is looked up in the object's class
+		// before the enclosing scope (LRM 18.7).
+		return false
+	}
 	decls := f.ix.fileLocked(uri).decls
 	scope := -1
 	for _, i := range cands {
@@ -1882,6 +2275,50 @@ func (f *occurrenceFilter) shadowed(uri string, occ occurrence) bool {
 			return false
 		}
 	}
+	if f.class != "" {
+		return f.hidesClassMember(decls, scope, occ)
+	}
+	return true
+}
+
+// hidesClassMember reports whether scope, the innermost scope that declares
+// the name and not as the target, proves a bare occ does not denote the class
+// member (LRM 23.9, 8.13, 8.24).
+//
+// Inside a class that is, derives from or might derive from the target's, or
+// in an out-of-block method of one, the inherited member is found before any
+// enclosing scope, so an outer declaration proves nothing: scope must lie
+// within every such class. A method's own local or argument (the "this.x = x"
+// shape) does hide the member. When scope is a class declaring the name
+// itself, that declaration hides an inherited property; for a method it may
+// be an override (LRM 8.20), so it is kept unless the class cannot derive from
+// the target's.
+func (f *occurrenceFilter) hidesClassMember(decls []Declaration, scope int, occ occurrence) bool {
+	s := &decls[scope]
+	for i := range decls {
+		e := &decls[i]
+		var name string
+		switch {
+		case e.Kind == KindClass:
+			name = e.Name
+		case (e.Kind == KindFunction || e.Kind == KindTask) && e.ClassScope != "":
+			name = e.ClassScope
+		default:
+			continue
+		}
+		if i == scope || !posWithin(e, int(occ.line), int(occ.character)) {
+			continue
+		}
+		if !f.ix.derivesLocked(name, f.class) {
+			continue
+		}
+		if !narrower(s, e) {
+			return false // scope is outside a class that may inherit the member
+		}
+	}
+	if s.Kind == KindClass && (f.classMember == KindFunction || f.classMember == KindTask) {
+		return !f.ix.derivesLocked(s.Name, f.class)
+	}
 	return true
 }
 
@@ -1895,6 +2332,11 @@ func (ix *Index) containerScopeLocked(uri string, d *Declaration) (*Declaration,
 	parent := &ix.fileLocked(uri).decls[d.Parent]
 	if d.Kind == KindArgument {
 		return parent, parent.Kind == KindFunction || parent.Kind == KindTask
+	}
+	// A local declared in a function or task body is visible only inside it
+	// (LRM 6.21, 13.3, 23.9).
+	if parent.Kind == KindFunction || parent.Kind == KindTask {
+		return parent, true
 	}
 	if parent.Kind != KindModule && parent.Kind != KindInterface && parent.Kind != KindProgram {
 		return nil, false
@@ -2000,7 +2442,7 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 	return dedupLocations(out)
 }
 
-// CompleteSymbols returns the first limit distinct declared names starting
+// CompleteSymbolsAt returns the first limit distinct declared names starting
 // with prefix, in name order, across the whole index -- for general
 // identifier completion (types, functions, tasks, classes, packages, enum
 // members, ...). It's deliberately not scope-restricted the way
@@ -2010,27 +2452,137 @@ func (ix *Index) ScopedOccurrencesForInstantiationConnection(moduleName, name st
 // doesn't. A name that happens to be declared multiple times (e.g. a
 // prototype and its out-of-line body) is only returned once.
 //
+// The one restriction applied needs no elaborator: a name whose every
+// declaration is a class member the cursor, at line and character of uri,
+// cannot reach is left out (LRM 8.18). A local member is reached only inside
+// its own class, nested classes and out-of-block methods included; a
+// protected one also inside a class derived from it.
+//
 // truncated reports that at least one further match existed beyond limit,
 // so the caller can mark its response incomplete. A limit <= 0 means no cap
 // (truncated is then always false). The matches are a contiguous run of
 // the sorted name list (see sortedNamesLocked), found by binary search, so
 // a request costs its result size rather than a pass over every name in
 // the workspace -- completion runs on every keystroke.
-func (ix *Index) CompleteSymbols(prefix string, limit int) (syms []Symbol, truncated bool) {
+func (ix *Index) CompleteSymbolsAt(uri string, line, character int, prefix string, limit int) (syms []Symbol, truncated bool) {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
+	classes := ix.classesAtLocked(uri, line, character)
+	return ix.completeLocked(prefix, limit, func(r declRef) bool {
+		fd := ix.fileLocked(r.uri)
+		d := &fd.decls[r.idx]
+		owner := ""
+		if d.Parent >= 0 && fd.decls[d.Parent].Kind == KindClass {
+			owner = fd.decls[d.Parent].Name
+		}
+		switch d.Access {
+		case "local":
+			return owner != "" && classes[owner]
+		case "protected":
+			for c := range classes {
+				if owner == "" || ix.derivesLocked(c, owner) {
+					return true
+				}
+			}
+			return false
+		}
+		return true
+	})
+}
 
+// derivesLocked reports whether class name is base or derives from it
+// through "extends". A chain that reaches a class the index does not hold (a
+// type parameter, or a library outside the workspace) may lead anywhere, so
+// it counts as deriving.
+func (ix *Index) derivesLocked(name, base string) bool {
+	seen := map[string]bool{}
+	next := []string{name}
+	for len(next) > 0 {
+		n := next[0]
+		next = next[1:]
+		if n == base {
+			return true
+		}
+		if seen[n] {
+			continue
+		}
+		seen[n] = true
+		found := false
+		for _, r := range ix.byName[n] {
+			d := &ix.fileLocked(r.uri).decls[r.idx]
+			if d.Kind != KindClass {
+				continue
+			}
+			found = true
+			if d.Extends != "" {
+				next = append(next, d.Extends)
+			}
+		}
+		if !found {
+			return true
+		}
+	}
+	return false
+}
+
+// completeLocked lists the names starting with prefix, with the declarations
+// keep accepts (all of them for nil); a name with none is left out.
+func (ix *Index) completeLocked(prefix string, limit int, keep func(declRef) bool) (syms []Symbol, truncated bool) {
 	names := ix.sortedNamesLocked()
 	i, _ := slices.BinarySearch(names, prefix)
 	for ; i < len(names) && strings.HasPrefix(names[i], prefix); i++ {
+		refs := ix.byName[names[i]]
+		if keep != nil {
+			refs = slices.DeleteFunc(slices.Clone(refs), func(r declRef) bool { return !keep(r) })
+			if len(refs) == 0 {
+				continue
+			}
+		}
 		if limit > 0 && len(syms) == limit {
 			return syms, true
 		}
-		ref := ix.primaryRefLocked(ix.byName[names[i]])
+		ref := ix.primaryRefLocked(refs)
 		d := &ix.fileLocked(ref.uri).decls[ref.idx]
 		syms = append(syms, Symbol{Name: names[i], Kind: d.Kind, ReturnType: d.ReturnType(), Args: d.Args()})
 	}
 	return syms, false
+}
+
+// classesAtLocked names the classes whose members a cursor at line and
+// character of uri is inside: each class enclosing it, and the class of an
+// out-of-block method enclosing it.
+func (ix *Index) classesAtLocked(uri string, line, character int) map[string]bool {
+	fd := ix.fileLocked(uri)
+	var out map[string]bool
+	for i := range fd.decls {
+		d := &fd.decls[i]
+		name := ""
+		switch {
+		case d.Kind == KindClass:
+			name = d.Name
+		case d.ClassScope != "":
+			name = d.ClassScope
+		}
+		if name == "" || !declContains(d, line, character) {
+			continue
+		}
+		if out == nil {
+			out = map[string]bool{}
+		}
+		out[name] = true
+	}
+	return out
+}
+
+// declContains reports whether line and character fall within d's range.
+func declContains(d *Declaration, line, character int) bool {
+	if line < d.Line || line > d.EndLine {
+		return false
+	}
+	if line == d.Line && character < d.Character {
+		return false
+	}
+	return line != d.EndLine || character <= d.EndCharacter
 }
 
 // childRefsLocked returns every declRef that's a direct child of the
@@ -2180,7 +2732,7 @@ func (ix *Index) lookupQualifiedRefsLocked(qualifier, name string) ([]declRef, b
 // FindInstantiationPort/InstantiationPortInfo, mirroring
 // lookupQualifiedRefsLocked's "find container by name globally, then its
 // children" shape, but keyed by an instantiation's implicit module-name
-// context (see InstantiationPortNameAt/InstantiationParamNameAt) rather
+// context (see InstantiationPortNameIn/InstantiationParamNameIn) rather
 // than an explicit "::" qualifier.
 func (ix *Index) lookupInstantiationPortRefsLocked(moduleName, portName string) ([]declRef, bool) {
 	var out []declRef
@@ -2201,7 +2753,7 @@ func (ix *Index) lookupInstantiationPortRefsLocked(moduleName, portName string) 
 // instantiation site resolves to leaf's own "clk" port declaration) or,
 // identically, a parameter override's name (".WIDTH(" resolves to
 // leaf's own "WIDTH" parameter declaration, see
-// InstantiationParamNameAt) -- used for go-to-definition/declaration on
+// InstantiationParamNameIn) -- used for go-to-definition/declaration on
 // either kind of connection site, neither of which has any scope-chain
 // link to the instantiated module at all (the connection site's
 // enclosing scope is the instantiating module, not the instantiated
@@ -2434,7 +2986,7 @@ func before(l1, c1, l2, c2 int) bool {
 }
 
 // FileDeclarations returns a copy of uri's declarations, in the same order
-// and with the same Parent indices ScanDeclarations produced, for building
+// and with the same Parent indices scan produced, for building
 // a per-file symbol tree (documentSymbol) or filtering by kind
 // (foldingRange).
 func (ix *Index) FileDeclarations(uri string) []Declaration {
@@ -2454,14 +3006,14 @@ func IsContainer(kind Kind) bool {
 
 // WorkspaceSymbols returns the first limit declarations whose name contains
 // query (case-insensitive substring match -- deliberately more permissive
-// than CompleteSymbols' prefix match, since this backs an explicit "jump to
+// than CompleteSymbolsAt's prefix match, since this backs an explicit "jump to
 // symbol" search box rather than as-you-type completion, and a picker user
 // typing "axi" expects to find AXI_master), across the whole workspace.
-// Unlike CompleteSymbols, every declaration site is returned, not
+// Unlike CompleteSymbolsAt, every declaration site is returned, not
 // deduplicated by name.
 //
 // truncated, and a limit <= 0 meaning no cap, work exactly as in
-// CompleteSymbols -- and matter more here, since clients routinely fire an
+// CompleteSymbolsAt -- and matter more here, since clients routinely fire an
 // empty query the moment the picker opens, which matches every declaration
 // in the workspace.
 //
@@ -2503,29 +3055,6 @@ func (ix *Index) WorkspaceSymbols(query string, limit int) (syms []SymbolLocatio
 		}
 	}
 	return top.sorted()
-}
-
-// FindOccurrences lexes text and returns every identifier-like token equal
-// to name. Comments and string literals are already skipped by the lexer,
-// so this won't match text that merely looks like the name inside one.
-// It's a standalone, stateless utility (mainly useful for testing
-// occurrence-finding in isolation) -- Index.SetFile builds the same
-// information via Scan and keeps it up to date incrementally, and
-// Index.ScopedOccurrences is what actually backs
-// references/rename/documentHighlight; see Index's doc comment for why
-// that's the better choice at request time.
-func FindOccurrences(text string, name string) []Occurrence {
-	if name == "" {
-		return nil
-	}
-	lexToks, _ := lexer.Lex(text)
-	var out []Occurrence
-	for _, occ := range occurrencesFromSVParseTokens(lexToks) {
-		if occ.Name == name {
-			out = append(out, occ)
-		}
-	}
-	return out
 }
 
 // sortedKeys returns m's keys in ascending order: map iteration order is

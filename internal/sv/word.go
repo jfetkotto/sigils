@@ -3,7 +3,7 @@ package sv
 import (
 	"strings"
 
-	svtoken "github.com/jfetkotto/svparse/token"
+	svtoken "github.com/jfetkotto/svparse/v2/token"
 )
 
 // WordAt returns the identifier-like word touching the given zero-based
@@ -12,9 +12,11 @@ import (
 // by QualifierAt to check what precedes it). It operates on raw line text
 // without comment/string awareness -- a position inside a comment or
 // string literal that happens to spell a real declaration name will still
-// resolve. That's an accepted simplification: this package does lexical
+// resolve. That's an accepted simplification: WordAt does lexical
 // scanning, not parsing, so it has no notion of "inside a comment" at an
-// arbitrary cursor position without re-tokenizing the whole prefix.
+// arbitrary cursor position without re-tokenizing the whole prefix. WordAt and
+// the other ...At/...In helpers here work on the text under the cursor, which
+// may be mid-edit and unparseable; they do not use the parse tree.
 func WordAt(text string, line, character int) (word string, start int, ok bool) {
 	lineText, ok := lineAt(text, line)
 	if !ok {
@@ -76,6 +78,8 @@ func QualifierAt(text string, line, wordStart int) (string, bool) {
 // shape but for "." instead of "::", used to detect struct/union
 // field-access hover and hand the receiver off to the same resolution
 // hover already does for any other identifier -- see structFieldHover.
+// Element selects between the receiver and the "." are skipped, so
+// "bus[2].mi" and "grid[i][j].v" give "bus" and "grid".
 func DotReceiverAt(text string, line, wordStart int) (receiver string, start int, ok bool) {
 	lineText, ok := lineAt(text, line)
 	if !ok || wordStart < 1 {
@@ -85,7 +89,36 @@ func DotReceiverAt(text string, line, wordStart int) (receiver string, start int
 	if cursor < 1 || lineText[cursor-1] != '.' {
 		return "", 0, false
 	}
-	return WordAt(text, line, wordStart-1)
+	end, ok := skipSelects(lineText, cursor-1)
+	if !ok || end < 1 || !isIdentChar(lineText[end-1]) {
+		return "", 0, false
+	}
+	return WordAt(text, line, svtoken.UTF16Column(lineText, end))
+}
+
+// skipSelects steps back from end over any balanced "[...]" groups directly
+// before it and returns where they start.
+func skipSelects(lineText []rune, end int) (int, bool) {
+	for end > 0 && lineText[end-1] == ']' {
+		depth := 0
+		i := end - 1
+		for ; i >= 0; i-- {
+			switch lineText[i] {
+			case ']':
+				depth++
+			case '[':
+				depth--
+			}
+			if depth == 0 {
+				break
+			}
+		}
+		if i < 0 {
+			return 0, false
+		}
+		end = i
+	}
+	return end, true
 }
 
 // CompletionEditRange computes what a completion at (line, character)

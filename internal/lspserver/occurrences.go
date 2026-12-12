@@ -12,7 +12,8 @@ import (
 // wide for a module/class/package/etc., restricted to the enclosing
 // module/interface/program's span when that's a safe restriction,
 // workspace-wide minus provably unrelated same-named tokens for a package
-// member or file-scope declaration, and workspace-wide otherwise). This queries pre-built index data: no disk
+// member, class member or file-scope declaration, and workspace-wide
+// otherwise). This queries pre-built index data: no disk
 // I/O or re-tokenizing happens here, however large the workspace, since
 // Index.SetFile already did that work when the file was last scanned (at
 // startup, on open/change, or via the file watcher).
@@ -37,7 +38,7 @@ import (
 // A struct/union field access ("st_bundle.ckSideband") is checked next, via
 // sv.Index.ScopedOccurrencesForStructField -- the receiver-type resolution
 // hover (structFieldHover) and completion (structMemberCompletionItems)
-// already do, now on the references/rename side too. Without it a field name
+// also use, here on the references/rename side. Without it a field name
 // resolves to no declaration at all, and sv.Index.ScopedOccurrences falls
 // back to its unscoped, name-wide list: every identically-spelled identifier
 // in the workspace, including unrelated modules' ports and the named-port

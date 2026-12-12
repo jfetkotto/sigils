@@ -9,7 +9,7 @@ import (
 )
 
 // scopedOccurrencesAt is the convenience the production scopedOccurrences
-// deliberately no longer offers: it looks uri's text up and lexes it before
+// deliberately does not offer: it looks uri's text up and lexes it before
 // delegating. Every real handler already holds both, which is exactly why
 // scopedOccurrences takes them as parameters instead of re-deriving them
 // (see its doc comment); only tests need this step spelled out.

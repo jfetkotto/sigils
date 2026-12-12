@@ -1,7 +1,7 @@
 package sv
 
 import (
-	svtoken "github.com/jfetkotto/svparse/token"
+	svtoken "github.com/jfetkotto/svparse/v2/token"
 )
 
 // CallContext describes a function/task call whose argument list the
@@ -21,23 +21,17 @@ type CallContext struct {
 	ActiveName  string
 }
 
-// CallContextAt inspects text up to (line, character) and reports whether
+// CallContextIn inspects toks up to (line, character) and reports whether
 // the cursor sits inside the parenthesized argument list of a call to a
 // plain identifier, returning the callee and which argument is active.
 //
-// Like InstantiationContextAt this is a lexical heuristic over the raw
+// Like InstantiationContextIn this is a lexical heuristic over the raw
 // token stream, not a parse, since it has to work on a call still being
 // typed. It finds the innermost still-open "(" and requires an identifier
 // immediately before it. It doesn't decide whether that identifier is
 // really a function or task: the caller resolves it against the index, and
 // a miss (an instantiation, a declaration, a method call on an unresolved
 // receiver) is a safe failure mode that just yields no signature.
-func CallContextAt(text string, line, character int) (CallContext, bool) {
-	return CallContextIn(Lex(text), line, character)
-}
-
-// CallContextIn is CallContextAt against an already-lexed document -- see
-// Tokens.
 func CallContextIn(toks Tokens, line, character int) (CallContext, bool) {
 	prefix := toks[:tokensBefore(toks, line, character)]
 

@@ -70,9 +70,13 @@ func (s *Store) Get(uri URI) (Document, bool) {
 	return *doc, true
 }
 
-// Len reports how many documents are open.
-func (s *Store) Len() int {
+// URIs returns the open documents, in no particular order.
+func (s *Store) URIs() []URI {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.docs)
+	out := make([]URI, 0, len(s.docs))
+	for uri := range s.docs {
+		out = append(out, uri)
+	}
+	return out
 }

@@ -64,3 +64,10 @@ func TestGetReturnsCopy(t *testing.T) {
 		t.Fatalf("Get should return an independent copy, got mutated state: %q", fresh.Text)
 	}
 }
+
+// Len reports how many documents are open.
+func (s *Store) Len() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.docs)
+}
