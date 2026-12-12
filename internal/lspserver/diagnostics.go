@@ -98,6 +98,9 @@ type shownDiagnostic struct {
 	Severity              protocol.DiagnosticSeverity
 	Code                  string
 	Message               string
+	// Clause is the IEEE 1800-2023 clause that states the rule, shown after
+	// the message so that a designer can look it up.
+	Clause string
 	// Related are other places that explain it: for a finding in the body
 	// of a macro, which svparse reports where the macro is used, the place
 	// in each `define it was expanded from.
@@ -115,7 +118,7 @@ type shownRelated struct {
 func (d shownDiagnostic) equal(o shownDiagnostic) bool {
 	return d.Line == o.Line && d.Character == o.Character && d.EndLine == o.EndLine &&
 		d.EndCharacter == o.EndCharacter && d.Severity == o.Severity && d.Code == o.Code &&
-		d.Message == o.Message && slices.Equal(d.Related, o.Related)
+		d.Message == o.Message && d.Clause == o.Clause && slices.Equal(d.Related, o.Related)
 }
 
 // sameDiagnostics reports whether two lists hold the same diagnostics in the
@@ -133,7 +136,7 @@ func syntaxDiagnostics(diags []sv.Diagnostic) []shownDiagnostic {
 	for i, d := range diags {
 		out[i] = shownDiagnostic{
 			Line: d.Line, Character: d.Character, EndLine: d.Line, EndCharacter: d.Character + 1,
-			Severity: protocol.DiagnosticSeverityError, Message: d.Message,
+			Severity: protocol.DiagnosticSeverityError, Message: d.Message, Clause: d.Clause,
 		}
 	}
 	return out
@@ -151,6 +154,9 @@ func diagnosticsToProtocol(diags []shownDiagnostic) []protocol.Diagnostic {
 			Severity: &severity,
 			Source:   &source,
 			Message:  d.Message,
+		}
+		if d.Clause != "" {
+			out[i].Message += " (LRM " + d.Clause + ")"
 		}
 		if d.Code != "" {
 			code := protocol.IntegerOrString{Value: d.Code}

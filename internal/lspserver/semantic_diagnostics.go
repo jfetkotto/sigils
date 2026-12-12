@@ -201,7 +201,7 @@ func semanticDiagnostics(ds []diag.Diagnostic) []shownDiagnostic {
 		endLine, endChar := visibleEnd(r)
 		out[i] = shownDiagnostic{
 			Line: r.Line, Character: r.Character, EndLine: endLine, EndCharacter: endChar,
-			Severity: lspSeverity(d.Severity), Code: d.Code, Message: d.Message,
+			Severity: lspSeverity(d.Severity), Code: d.Code, Message: d.Message, Clause: d.Clause,
 		}
 		for _, rel := range d.Related {
 			if !isFileURI(rel.Range.File) {

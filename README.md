@@ -59,7 +59,7 @@ Flags, for your editor's server command: `-log-file <path>` (log there instead o
 - Workspace symbol search
 - Find references / rename, correctly scoped workspace-wide, including named instantiation-connection sites, resolved from either the port's declaration or any of its connection sites
 - Document highlight
-- Diagnostics (push model): svparse's preprocessor/parser errors plus semantic and lint findings (see Configuration), republished on open, edit, and file-watcher-triggered reindex (including a cascade to every file that `` `include``s a changed one)
+- Diagnostics (push model): svparse's preprocessor/parser errors plus semantic and lint findings (see Configuration), republished on open, edit, and file-watcher-triggered reindex (including a cascade to every file that `` `include``s a changed one). Each message ends with the IEEE 1800-2023 clause that states the rule, as `(LRM 6.22.3)`, so that it can be looked up
 - Workspace/file discovery: finds the root by walking upward for a `.sigils.yaml` marker, then recursively expands its filelists into the full source set (symlink-aware, so a read-only network-cache repo checkout still indexes correctly)
 
 ## Configuration
