@@ -10,8 +10,8 @@ import (
 
 // Neither glsp nor its jsonrpc2 transport recovers from a panicking
 // handler (verified against the glsp v0.2.2 and sourcegraph/jsonrpc2
-// v0.2.0 sources), so an unguarded panic -- a scanner edge case on
-// unusual input, say -- kills the server for the whole editor session.
+// v0.2.0 sources), so an unguarded panic -- a scanner, parser or
+// semantic-model edge case on unusual input, say -- kills the server for the whole editor session.
 // These wrappers convert a panic into a logged error response for that
 // one request instead; main.go applies them to every handler it wires
 // into the protocol.Handler.

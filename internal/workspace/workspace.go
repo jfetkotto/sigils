@@ -17,6 +17,19 @@ type SourceFile struct {
 	// ResolvedPath is the symlink-resolved real path, used for actual
 	// file reads.
 	ResolvedPath string
+
+	// Reference marks a file reached only through Config.ReferenceFilelists:
+	// it is read so its declarations resolve names, but it is not part of the
+	// configured design view. Defines and IncludeDirs are the ones of the
+	// reference filelist that reached it (shared by that filelist's files),
+	// so its own conditional code is scanned under its own build's macros.
+	Reference   bool
+	Defines     map[string]string
+	IncludeDirs []string
+
+	// Library marks a "-v" file: it is part of the design view, but is read
+	// on its own, sharing no macros with the other files.
+	Library bool
 }
 
 // Discoverer resolves the set of source files that make up a project view.

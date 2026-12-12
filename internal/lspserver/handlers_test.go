@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -24,7 +25,7 @@ func newTestServer() *Server {
 
 func TestInitializeFindsWorkspaceRootAndConfig(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte(`{"filelists":["products/Spu/SpuTO1/abc/top.f"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte("filelists: [products/Spu/SpuTO1/abc/top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	nested := filepath.Join(root, "ip", "Spu")
@@ -436,7 +437,7 @@ func TestTextDocumentDefinitionFollowsLiveEditsOverDisk(t *testing.T) {
 
 func TestInitializeWithFilelistConfigIndexesWorkspaceInBackground(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte(`{"filelists":["top.f"]}`), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, workspace.ConfigFileName), []byte("filelists: [top.f]\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "top.f"), []byte("leaf.sv\n"), 0o644); err != nil {
@@ -1392,11 +1393,10 @@ func TestTextDocumentDefinitionStillResolvesIdentifiersInAFileWithIncludes(t *te
 	}
 }
 
-// A port declared "direction net_type data_type name" (LRM 23.2.2.3) used
-// to be dropped from svparse's port list entirely, so it had no Declaration
-// here and every feature keyed off it silently returned nothing at each
-// instantiation site. Fixed in svparse v0.1.5; pinned here because the
-// symptom only ever surfaced downstream, in a different file from the cause.
+// A port declared "direction net_type data_type name" (LRM 23.2.2.3) needs a
+// Declaration here, or every feature keyed off it silently returns nothing at
+// each instantiation site: a symptom that shows downstream, in a different
+// file from the cause.
 func TestTextDocumentDefinitionResolvesAPortDeclaredWithANetType(t *testing.T) {
 	s := newTestServer()
 	openDoc(t, s, "file:///leaf.sv", "module leaf(\n  input  wire  logic       clk,\n  input  wire  logic [3:0] requestBuff_a\n);\nendmodule\n")
@@ -1444,8 +1444,8 @@ func TestFileDocumentsAreStillIndexed(t *testing.T) {
 
 // glsp gates only non-initialize methods before initialization, so a
 // client that re-handshakes lands in Initialize twice. The first indexing
-// pass and its fsnotify watcher used to leak for the life of the process,
-// because Shutdown can only ever cancel the newest.
+// pass and its fsnotify watcher must be cancelled there, or they leak for the
+// life of the process, because Shutdown can only ever cancel the newest.
 func TestSecondInitializeCancelsTheFirstIndexingPass(t *testing.T) {
 	root := t.TempDir()
 	s := newTestServer()
@@ -1766,5 +1766,108 @@ endmodule
 	// Inside the function declaration's own header: no signature.
 	if got = help(0, 26); got != nil {
 		t.Fatalf("expected nil inside a declaration header, got %+v", got)
+	}
+}
+
+// A modport written after an interface instance in a port connection, plain
+// or on an element of an interface array, resolves to the modport declared
+// in the instance's interface.
+func TestTextDocumentDefinitionOnModportOfInterfaceInstance(t *testing.T) {
+	s := newTestServer()
+	openDoc(t, s, "file:///bus_if.sv", "interface bus_if;\n  logic v;\n  modport mi (input v);\nendinterface\n")
+	openDoc(t, s, "file:///other_if.sv", "interface other_if;\n  logic w;\n  modport mi (input w);\nendinterface\n")
+	openDoc(t, s, "file:///leaf.sv", "module leaf (bus_if.mi b);\nendmodule\n")
+	src := "module top;\n  bus_if single ();\n  bus_if bus [3:0] ();\n  bus_if grid [1:0][1:0] ();\n  leaf u0 (.b(single.mi));\n  leaf u1 (.b(bus[2].mi));\n  leaf u2 (.b(grid[1][0].mi));\nendmodule\n"
+	openDoc(t, s, "file:///top.sv", src)
+
+	lines := strings.Split(src, "\n")
+	for _, line := range []int{4, 5, 6} {
+		char := strings.LastIndex(lines[line], "mi")
+		locs := definitionAt(t, s, "file:///top.sv", line, char)
+		if len(locs) != 1 || locs[0].URI != "file:///bus_if.sv" || locs[0].Range.Start.Line != 2 {
+			t.Errorf("line %d (%q): got %+v, want bus_if's modport mi", line, lines[line], locs)
+		}
+	}
+}
+
+// TestTextDocumentCompletionClassMemberAccess leaves out class members the
+// cursor cannot reach (LRM 8.18): a local one outside its class and its
+// out-of-block methods, and a protected one outside its class and the
+// classes derived from it. A class whose base is not in the index may derive
+// from anything, so it sees protected members.
+func TestTextDocumentCompletionClassMemberAccess(t *testing.T) {
+	s := newTestServer()
+	uri := "file:///a.sv"
+	src := `class base;
+  local int acc_lv;
+  protected int acc_pv;
+  int acc_v;
+  local function int acc_lf(); return 0; endfunction
+  extern function void outside();
+  function void own_use(); acc_v = 0; endfunction
+endclass
+function void base::outside(); acc_v = 1; endfunction
+class other;
+  function void g(); acc_v = 2; endfunction
+endclass
+class mid extends base;
+endclass
+class leaf extends mid;
+  function void g(); acc_v = 4; endfunction
+endclass
+class open_base extends not_indexed;
+  function void g(); acc_v = 5; endfunction
+endclass
+class cyc_a extends cyc_b;
+  function void g(); acc_v = 6; endfunction
+endclass
+class cyc_b extends cyc_a;
+endclass
+module top;
+  initial acc_v = 3;
+endmodule
+`
+	if err := s.TextDocumentDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+		TextDocument: protocol.TextDocumentItem{URI: uri, LanguageID: "systemverilog", Version: 1, Text: src},
+	}); err != nil {
+		t.Fatalf("DidOpen: %v", err)
+	}
+	labels := func(marker string) []string {
+		t.Helper()
+		idx := strings.Index(src, marker) + len(marker) - len("_v = 0;") + 1
+		line := strings.Count(src[:idx], "\n")
+		character := idx - strings.LastIndex(src[:idx], "\n") - 1
+		result, err := s.TextDocumentCompletion(nil, &protocol.CompletionParams{
+			TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+				TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+				Position:     protocol.Position{Line: uint32(line), Character: uint32(character)},
+			},
+		})
+		if err != nil {
+			t.Fatalf("TextDocumentCompletion: %v", err)
+		}
+		items, _ := result.([]protocol.CompletionItem)
+		var out []string
+		for _, it := range items {
+			out = append(out, it.Label)
+		}
+		return out
+	}
+	all := []string{"acc_lf", "acc_lv", "acc_pv", "acc_v"}
+	for _, tc := range []struct {
+		marker string
+		want   []string
+	}{
+		{"acc_v = 0;", all},
+		{"acc_v = 1;", all},
+		{"acc_v = 2;", []string{"acc_v"}},
+		{"acc_v = 3;", []string{"acc_v"}},
+		{"acc_v = 4;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 5;", []string{"acc_pv", "acc_v"}},
+		{"acc_v = 6;", []string{"acc_v"}},
+	} {
+		if got := labels(tc.marker); !slices.Equal(got, tc.want) {
+			t.Errorf("at %q: completions %q, want %q", tc.marker, got, tc.want)
+		}
 	}
 }

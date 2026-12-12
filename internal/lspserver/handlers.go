@@ -69,6 +69,8 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 	s.watchCancel = cancel
 	s.snippetSupport = clientSupportsSnippets(params)
 	s.mu.Unlock()
+	s.sem.SetLint(s.lintConfig(cfg))
+	s.sem.SetCheckAssignments(cfg.CheckAssignmentsEnabled())
 	if prevCancel != nil {
 		s.log.Warning("initialize received again; cancelling the previous indexing pass")
 		prevCancel()
@@ -84,8 +86,14 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 	change := protocol.TextDocumentSyncKindFull
 	serverVersion := version.String()
 
+	var tokenProvider any
+	if cfg.SemanticTokensEnabled() {
+		tokenProvider = &protocol.SemanticTokensOptions{Legend: semanticTokensLegend(), Full: true}
+	}
+
 	return protocol.InitializeResult{
 		Capabilities: protocol.ServerCapabilities{
+			SemanticTokensProvider: tokenProvider,
 			TextDocumentSync: &protocol.TextDocumentSyncOptions{
 				OpenClose: &openClose,
 				Change:    &change,
@@ -140,6 +148,15 @@ func (s *Server) Shutdown(_ *glsp.Context) error {
 	s.mu.Lock()
 	s.shutdownReceived = true
 	cancel := s.watchCancel
+	if s.semTimer != nil {
+		s.semTimer.Stop()
+	}
+	if s.macroTimer != nil {
+		s.macroTimer.Stop()
+	}
+	for _, t := range s.includerTimers {
+		t.Stop()
+	}
 	s.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -165,6 +182,7 @@ func (s *Server) TextDocumentDidOpen(_ *glsp.Context, params *protocol.DidOpenTe
 	// files -- see isFileURI.
 	if isFileURI(doc.URI) {
 		s.publishDiagnostics(s.index.SetFile(doc.URI, doc.Text))
+		s.rescanIncluder(doc.URI)
 	}
 	s.log.Infof("opened %s", doc.URI)
 	return nil
@@ -196,6 +214,7 @@ func (s *Server) TextDocumentDidChange(_ *glsp.Context, params *protocol.DidChan
 	}
 	if isFileURI(string(params.TextDocument.URI)) {
 		s.publishDiagnostics(s.index.SetFile(string(params.TextDocument.URI), text))
+		s.scheduleIncluder(string(params.TextDocument.URI))
 	}
 	return nil
 }
@@ -227,20 +246,27 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 		return nil
 	}
 	s.publishDiagnostics(s.index.SetFile(string(uri), string(data)))
+	s.rescanIncluder(string(uri))
 	return nil
 }
 
-// TextDocumentDefinition resolves the identifier under the cursor against
-// the declaration index. See sv.Index's doc comment for exactly what
+// TextDocumentDefinition resolves the identifier under the cursor. With the
+// semanticNavigation setting it asks svparse's semantic model first
+// (semanticDefinition); when that has no answer, or the setting is off, it
+// resolves against the declaration index. See sv.Index's doc comment for exactly what
 // "scope-aware" means here -- qualified (Pkg::name) and scope-chain
 // resolution, not full LRM-compliant elaboration. It prefers a real body
 // over an extern/pure-virtual/DPI-import prototype when both are known for
 // the same name -- see sv.Index.FindDefinition.
 func (s *Server) TextDocumentDefinition(_ *glsp.Context, params *protocol.DefinitionParams) (any, error) {
+	if locs, ok := s.semanticDefinition(params.TextDocument.URI, params.Position); ok {
+		return locs, nil
+	}
 	return s.resolveWordAt(params.TextDocument.URI, params.Position, s.index.FindDefinition)
 }
 
-// TextDocumentDeclaration is TextDocumentDefinition's counterpart: it
+// TextDocumentDeclaration is TextDocumentDefinition's counterpart, always
+// answered from the declaration index (never the semantic model): it
 // prefers an extern/pure-virtual/DPI-import prototype over a real body
 // when both are known for the same name -- see sv.Index.FindDeclaration.
 // For every other SV construct (module, typedef, in-body function/task,
@@ -330,7 +356,7 @@ func (s *Server) resolveWordAt(
 // The caller resolves receiver once and hands it to every lookup here,
 // rather than each lookup resolving it again: a receiver that turns out not
 // to be a struct (an interface instance, or a hierarchical reference
-// matching nothing) used to be resolved once per candidate kind. Scope
+// matching nothing) would otherwise be resolved once per candidate kind. Scope
 // resolution for it uses the original cursor position, not receiver's own
 // column, the same as every other lookup from this position.
 func (s *Server) memberLocation(recv *sv.Declaration, word string) (sv.Location, bool) {
@@ -347,12 +373,12 @@ func (s *Server) memberLocation(recv *sv.Declaration, word string) (sv.Location,
 // declaration inside its struct/union typedef, mirroring structFieldHover
 // on the query side.
 //
-// Without it, goto-definition was the last cursor handler still resolving
-// a field access by plain name: hover (structFieldHover) and
-// references/rename/highlight (ScopedOccurrencesForStructField) both go
-// through the receiver's type, so on "link.addr" where some unrelated
-// module also declares a port "addr", hover was right and F12 jumped into
-// the unrelated module -- silently wrong rather than simply empty.
+// Like hover (structFieldHover) and references/rename/highlight
+// (ScopedOccurrencesForStructField), goto-definition goes through the
+// receiver's type rather than resolving a field access by plain name: on
+// "link.addr" where some unrelated module also declares a port "addr", a
+// plain-name lookup would jump into the unrelated module -- silently wrong
+// rather than simply empty.
 func (s *Server) structFieldLocation(recv *sv.Declaration, word string) (sv.Location, bool) {
 	if recv.TypeName == "" {
 		return sv.Location{}, false
@@ -442,10 +468,10 @@ const maxSymbolCompletions = 200
 // TextDocumentCompletion offers four kinds of completion:
 //  1. Named-port-connection completion when the cursor is inside a
 //     module/interface/program instantiation's port-list parens -- see
-//     sv.InstantiationContextAt.
+//     sv.InstantiationContextIn.
 //  2. Parameter-override completion when the cursor is inside an
 //     instantiation's "#( ... )" parameter list instead -- see
-//     sv.InstantiationParamContextAt. Reuses portCompletionItems with
+//     sv.InstantiationParamContextIn. Reuses portCompletionItems with
 //     wantCallSnippet=true (it's generic over the []sv.Port it's given);
 //     only "localparam" entries are excluded from the candidates
 //     (sv.Index.Params), since those can never legally appear on the
@@ -455,21 +481,24 @@ const maxSymbolCompletions = 200
 //     sv.Index.HoverInfo, the same resolution goto-definition and hover
 //     already use) to a port or variable whose own declared type is
 //     itself a struct/union typedef or an interface -- see
-//     structMemberCompletionItems. Deliberately narrow:
+//     structMemberCompletionItems (interface members go through
+//     sv.Index.FindInterfaceMember). Deliberately narrow:
 //     only a *direct* struct/union typedef reference is resolved, not a
 //     chain of plain alias typedefs that eventually names one, not nested
 //     field-of-field access ("a.b.c" where b is itself struct-typed --
 //     sv.Port, reused for sv.Declaration.Fields, has no structured type of
-//     its own to recurse into), and not class member access. Those remain
-//     future work.
+//     its own to recurse into), and not class member access. Those are not
+//     resolved.
 //  4. Otherwise, general prefix-based identifier completion against every
 //     declared symbol in the workspace index (types, functions/tasks,
-//     classes, packages, enum members, ...) -- see sv.Index.CompleteSymbols.
-//     This isn't type- or scope-aware: an enum member from a wholly
+//     classes, packages, enum members, ...) -- see sv.Index.CompleteSymbolsAt.
+//     This isn't type- or scope-aware (apart from hiding class members the
+//     cursor cannot access, LRM 8.18): an enum member from a wholly
 //     unrelated type, or a function that isn't actually reachable from
 //     here, can still show up as a candidate, since confirming reachability
-//     needs the same elaboration this lexical index doesn't do. This is
-//     also still what a dot-qualified receiver that ISN'T a resolved
+//     needs the same elaboration this lexical index doesn't do (internal/semantic
+//     holds the semantic model). This is
+//     also what a dot-qualified receiver that ISN'T a resolved
 //     struct/union (a plain "logic" variable, an unresolved name, ...)
 //     falls back to -- an empty typed prefix there (cursor right after the
 //     dot) still means no completions at all, same as any other
@@ -504,7 +533,7 @@ func (s *Server) TextDocumentCompletion(_ *glsp.Context, params *protocol.Comple
 		return completionResult(items, false), nil
 	}
 
-	items, truncated := s.symbolCompletionItems(text, line, character)
+	items, truncated := s.symbolCompletionItems(text, params.TextDocument.URI, line, character)
 	return completionResult(items, truncated), nil
 }
 
@@ -596,7 +625,7 @@ func (s *Server) portCompletionItems(text string, line, character int, ports []s
 // nor an interface) -- the caller falls back to general symbol completion
 // in that case, not an empty result, since a bare "." after something
 // else entirely (a plain "logic" variable, an unresolved name) is still a
-// valid, if unscoped, completion request, same as before this existed.
+// valid, if unscoped, completion request.
 func (s *Server) structMemberCompletionItems(text, uri string, line, character int) ([]protocol.CompletionItem, bool) {
 	prefixStart, hasDot := sv.CompletionEditRange(text, line, character)
 	if !hasDot {
@@ -625,7 +654,7 @@ func (s *Server) structMemberCompletionItems(text, uri string, line, character i
 // maxSymbolCompletions, so the caller can mark the response incomplete
 // (see completionResult) rather than let the client mistake a capped
 // result for the full symbol table.
-func (s *Server) symbolCompletionItems(text string, line, character int) ([]protocol.CompletionItem, bool) {
+func (s *Server) symbolCompletionItems(text, uri string, line, character int) ([]protocol.CompletionItem, bool) {
 	prefixStart, _ := sv.CompletionEditRange(text, line, character)
 	prefix := sv.LineSlice(text, line, prefixStart, character)
 	if prefix == "" {
@@ -635,7 +664,7 @@ func (s *Server) symbolCompletionItems(text string, line, character int) ([]prot
 		return nil, false
 	}
 
-	symbols, truncated := s.index.CompleteSymbols(prefix, maxSymbolCompletions)
+	symbols, truncated := s.index.CompleteSymbolsAt(uri, line, character, prefix, maxSymbolCompletions)
 	if len(symbols) == 0 {
 		return nil, false
 	}

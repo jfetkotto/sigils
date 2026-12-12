@@ -1,7 +1,7 @@
 // Package initcmd implements "sigils init": it writes a .sigils.yaml for a
-// workspace with a placeholder for the filelist (or the filelists named on the
-// command line), so the file is a starting point to edit rather than something
-// to write from the docs.
+// workspace that spells out every option the server reads, with the lint rules
+// at their default levels and a placeholder for the filelist, so the file is a
+// complete starting point to edit rather than something to write from the docs.
 package initcmd
 
 import (
@@ -14,15 +14,30 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/jfetkotto/svparse/v2/lint"
 	"go.yaml.in/yaml/v3"
 
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
-// file is the layout of the generated .sigils.yaml: every field
-// workspace.Config reads.
+// file is the layout of the generated .sigils.yaml. It lists every field
+// workspace.Config reads, without omitting the empty ones, which is what makes
+// the file worth generating.
 type file struct {
-	Filelists []string `yaml:"filelists"`
+	Filelists           []string `yaml:"filelists"`
+	ReferenceFilelists  []string `yaml:"referenceFilelists"`
+	CarryMacros         bool     `yaml:"carryMacros"`
+	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
+	CheckAssignments    bool     `yaml:"checkAssignments"`
+	SemanticTokens      bool     `yaml:"semanticTokens"`
+	SemanticNavigation  bool     `yaml:"semanticNavigation"`
+	Lint                lintPart `yaml:"lint"`
+}
+
+type lintPart struct {
+	Enabled bool              `yaml:"enabled"`
+	Rules   map[string]string `yaml:"rules"`
+	Ignore  []string          `yaml:"ignore"`
 }
 
 // PlaceholderFilelist stands in for the filelist until the user names theirs.
@@ -38,7 +53,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	printOnly := fs.Bool("print", false, "print the file instead of writing it")
 	fs.Usage = func() {
 		fmt.Fprintf(stderr, "usage: sigils init [-force] [-print] [-filelist path]... [dir]\n\n"+
-			"Writes %s in dir (default: the current directory) with a placeholder\n"+
+			"Writes %s in dir (default: the current directory) with every option at\n"+
+			"its default, including the lint rules and their levels, and a placeholder\n"+
 			"for the filelist to replace.\n\n", workspace.ConfigFileName)
 		fs.PrintDefaults()
 	}
@@ -99,9 +115,22 @@ type multi []string
 func (m *multi) String() string     { return strings.Join(*m, ",") }
 func (m *multi) Set(s string) error { *m = append(*m, filepath.ToSlash(s)); return nil }
 
-// Render returns the file's text for the given top-level filelists.
+// Render returns the file's text for the given top-level filelists: every
+// option, and every lint rule at the level it runs at by default.
 func Render(filelists []string) ([]byte, error) {
-	f := file{Filelists: append([]string{}, filelists...)}
+	rules := map[string]string{}
+	for _, r := range lint.Rules() {
+		rules[r.Name] = r.Severity.String()
+	}
+	f := file{
+		Filelists:           append([]string{}, filelists...),
+		CarryMacros:         true,
+		SemanticDiagnostics: true,
+		CheckAssignments:    false,
+		SemanticTokens:      true,
+		SemanticNavigation:  false,
+		Lint:                lintPart{Enabled: true, Rules: rules, Ignore: []string{}},
+	}
 	var buf bytes.Buffer
 	enc := yaml.NewEncoder(&buf)
 	enc.SetIndent(2)

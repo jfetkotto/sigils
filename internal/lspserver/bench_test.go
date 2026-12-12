@@ -180,9 +180,9 @@ func BenchmarkWorkspaceSymbolsQuery(b *testing.B) {
 }
 
 // Cursor on "begin". A keyword never resolves to a declaration, and
-// occurrences deliberately record keyword tokens, so this used to fall
-// into the unscoped fallback and flatten every "begin" in the workspace
-// before discarding all but the current file's.
+// occurrences deliberately record keyword tokens; the unscoped fallback
+// would flatten every "begin" in the workspace before discarding all but the
+// current file's.
 func BenchmarkDocumentHighlightKeyword(b *testing.B) {
 	s, probe := benchWorkspace(b)
 	params := &protocol.DocumentHighlightParams{
@@ -293,7 +293,7 @@ func BenchmarkDefinitionWideModule(b *testing.B) {
 func BenchmarkCascadeHeaderSave(b *testing.B) {
 	dir := b.TempDir()
 	s := newTestServer()
-	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil))
+	s.index.SetIncludeResolverFactory(newIncludeResolverFactory(nil, nil))
 	hdr := filepath.Join(dir, "hdr.svh")
 	if err := os.WriteFile(hdr, []byte("typedef logic [7:0] byte_t;\n"), 0o644); err != nil {
 		b.Fatal(err)
@@ -360,6 +360,61 @@ func BenchmarkTypeDeclarationThenComplete(b *testing.B) {
 		}
 		if _, err := s.TextDocumentCompletion(nil, completion); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// Hover straight after an edit: the first hover after any change rebuilds
+// the semantic model of the whole workspace, so this is its worst case (the
+// model is reused for further hovers until the next edit).
+func BenchmarkHoverAfterEdit(b *testing.B) {
+	s, probe := benchWorkspace(b)
+	pos := benchPos(b, benchModule(0), "ckSideband")
+	pos.Character += 2
+	params := &protocol.HoverParams{TextDocumentPositionParams: benchTextDocPos(probe, pos)}
+	texts := [2]string{benchModule(0), benchModule(0) + "\n"}
+	b.ResetTimer()
+	for i := range b.N {
+		change := &protocol.DidChangeTextDocumentParams{
+			TextDocument: protocol.VersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(probe)},
+				Version:                int32(i + 2),
+			},
+			ContentChanges: []any{protocol.TextDocumentContentChangeEventWhole{Text: texts[i%2]}},
+		}
+		if err := s.TextDocumentDidChange(nil, change); err != nil {
+			b.Fatal(err)
+		}
+		if h, err := s.TextDocumentHover(nil, params); err != nil || h == nil {
+			b.Fatalf("hover = %v, %v", h, err)
+		}
+	}
+}
+
+// Semantic go-to-definition straight after an edit: the first request builds
+// the model and the navigation index of the whole workspace.
+func BenchmarkSemanticDefinitionAfterEdit(b *testing.B) {
+	s, probe := benchWorkspace(b)
+	on := true
+	s.cfg.SemanticNavigation = &on
+	pos := benchPos(b, benchModule(0), "ckSideband")
+	pos.Character += 2
+	params := &protocol.DefinitionParams{TextDocumentPositionParams: benchTextDocPos(probe, pos)}
+	texts := [2]string{benchModule(0), benchModule(0) + "\n"}
+	b.ResetTimer()
+	for i := range b.N {
+		change := &protocol.DidChangeTextDocumentParams{
+			TextDocument: protocol.VersionedTextDocumentIdentifier{
+				TextDocumentIdentifier: protocol.TextDocumentIdentifier{URI: protocol.DocumentUri(probe)},
+				Version:                int32(i + 2),
+			},
+			ContentChanges: []any{protocol.TextDocumentContentChangeEventWhole{Text: texts[i%2]}},
+		}
+		if err := s.TextDocumentDidChange(nil, change); err != nil {
+			b.Fatal(err)
+		}
+		if res, err := s.TextDocumentDefinition(nil, params); err != nil || res == nil {
+			b.Fatalf("definition = %v, %v", res, err)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package sv
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -856,7 +857,7 @@ func TestHoverInfoResolvesFileScopeDeclarationWithNoEnclosingContainer(t *testin
 	// enclosing module/package -- innermostContaining never finds a
 	// container to walk from, so this only resolves via the direct
 	// self-reference check (lookupSelfRefLocked), not the scope-chain
-	// walk. Regression guard: this used to return no match at all.
+	// walk. Regression guard: it must find a match.
 	ix := NewIndex()
 	ix.SetFile("file:///defs.svh", "typedef logic [7:0] bus_t;\n")
 
@@ -1236,11 +1237,8 @@ func TestScopedOccurrencesFileScopeFunctionStaysWorkspaceWide(t *testing.T) {
 
 func TestScopedOccurrencesUnresolvedFallsBackToUnrestricted(t *testing.T) {
 	ix := NewIndex()
-	// "clk" appears only inside an "initial" statement -- svparse's
-	// declaration-grade parser never parses statement/expression content
-	// (a function/task/initial body is recognized and skipped), so this
-	// never becomes a real Declaration anywhere, even though the raw
-	// lexer-based occurrence scan still records it as a token.
+	// "clk" is used and declared nowhere, so no Declaration scopes the query,
+	// though the lexer-based occurrence scan still records it.
 	ix.SetFile("file:///a.sv", "module top;\n  initial clk = 1;\nendmodule\n")
 	ix.SetFile("file:///b.sv", "module other;\n  initial clk = 1;\nendmodule\n")
 
@@ -1491,9 +1489,9 @@ func mustWorkspaceSymbols(ix *Index, query string) []SymbolLocation {
 
 // A package body split across a .sv that opens the package and one or
 // more .svh headers is an ordinary layout, and the members that arrive
-// through the `include used to be invisible to package-member lookup:
+// through the `include must be visible to package-member lookup:
 // walkDecls has to drop their cross-file Parent link, so childRefsLocked
-// never saw them as children of the package. These exercise both
+// does not see them as children of the package. These exercise both
 // directions of the membership the memberLink side channel restores.
 
 // pkgWithHeaderIndex builds the canonical split-package workspace:
@@ -1685,10 +1683,10 @@ func TestQualifiedLookupSurvivesAStandaloneRescanOfTheHeader(t *testing.T) {
 }
 
 func TestScopedOccurrencesOnAnIncludedPackageMemberStaysUnrestricted(t *testing.T) {
-	// Resolution now succeeds where it used to fail, but the declaration
-	// still carries Parent -1 in its own bucket, so containerScopeLocked
-	// still declines to restrict and rename keeps returning the
-	// workspace-wide occurrence list it always did.
+	// Resolution succeeds through the memberLink, but the declaration
+	// carries Parent -1 in its own bucket, so containerScopeLocked
+	// declines to restrict and rename returns the workspace-wide
+	// occurrence list.
 	ix := pkgWithHeaderIndex()
 	// Occurrence data for a file only ever comes from its own direct
 	// SetFile call, which the server issues for every include-discovered
@@ -1720,9 +1718,9 @@ func TestFindDefinitionResolvesFileScopeTypedefFromInsideAModule(t *testing.T) {
 }
 
 // An import statement lands in the bucket of the file it's written in,
-// exactly like a declaration, so one written in a header used to be
-// invisible to the file that `include d it -- even though after
-// preprocessing it's just an import sitting in the includer.
+// exactly like a declaration, so one written in a header must be made
+// visible to the file that `include s it -- after preprocessing it's just an
+// import sitting in the includer.
 
 const commonPkgSrc = "package common_pkg;\n  typedef logic [7:0] t_common;\n  typedef logic t_other;\nendpackage\n"
 
@@ -2036,9 +2034,9 @@ func TestScopedOccurrencesForStructFieldDeclinesWhenReceiverIsNotAStruct(t *test
 	}
 }
 
-// Deleting an `include line must retract what that header contributed. It
-// used to keep both its declarations and its diagnostics indefinitely, and
-// stay out of touchedURIs so the server never republished to clear them.
+// Deleting an `include line must retract what that header contributed: its
+// declarations and its diagnostics, and the header must be in touchedURIs so
+// the server republishes to clear them.
 func TestSetFileRetractsAnIncludeThatIsNoLongerThere(t *testing.T) {
 	ix := NewIndex()
 	ix.SetIncludeResolverFactory(func() IncludeResolver {
@@ -2210,7 +2208,7 @@ func TestDoubleWildcardImportResolvesToOneLocation(t *testing.T) {
 }
 
 // preferGloballyLocked's filter is name + Kind + Prototype with no scope,
-// so an unrelated class's same-named method used to be offered alongside
+// so it must not offer an unrelated class's same-named method alongside
 // (or instead of) the right one. UVM code defines build_phase in hundreds
 // of classes.
 func TestPrototypePreferenceDoesNotReachIntoAnUnrelatedClass(t *testing.T) {
@@ -2619,5 +2617,323 @@ logic add_var;
 	}
 	if v := got["add_var"]; v.ReturnType != "" || v.Args != nil {
 		t.Fatalf("add_var = %+v, want no signature for a variable", v)
+	}
+}
+
+func TestSnapshotIncluded(t *testing.T) {
+	ix := NewIndex()
+	for _, u := range []string{"a.sv", "b.svh", "c.svh", "x.svh", "y.svh", "lone.sv"} {
+		ix.SetFile("file:///"+u, "module "+strings.TrimSuffix(strings.TrimSuffix(u, ".sv"), ".svh")+"; endmodule")
+	}
+	// a.sv includes b.svh, which includes c.svh (the set is transitive); x and
+	// y include each other with no root.
+	ix.recordDependencies("file:///a.sv", []string{"file:///b.svh", "file:///c.svh"})
+	ix.recordDependencies("file:///b.svh", []string{"file:///c.svh"})
+	ix.recordDependencies("file:///x.svh", []string{"file:///y.svh"})
+	ix.recordDependencies("file:///y.svh", []string{"file:///x.svh"})
+	got := ix.Snapshot().Included
+	want := map[string][]string{"file:///b.svh": {"file:///a.sv"}, "file:///c.svh": {"file:///a.sv"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Included = %v, want %v", got, want)
+	}
+}
+
+// classMemberLines returns the 0-based lines of the occurrences of the class
+// member x queried at (line, char) of uri, per file.
+func classMemberLines(ix *Index, uri string, line, char int) map[string][]int {
+	return pkgMemberLines(ix.ScopedOccurrences(uri, line, char, "x", "", false))
+}
+
+const classBase = "class c;\n  int x;\n  function void set(int x);\n    this.x = x;\n  endfunction\nendclass\n"
+
+// A class member is reached by "h.x", "this.x" and "C::x" (LRM 8.5, 8.11,
+// 8.23), but not through a package, the compilation unit, a module port name
+// or a local that hides it (LRM 23.3.2, 26.4, 23.9).
+func TestScopedOccurrencesClassMemberDropsProvablyUnrelated(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", classBase)
+	ix.SetFile("file:///other.sv", "package p;\n  int x;\nendpackage\n"+
+		"module leaf(input logic x);\n  assign x = 1'b0;\nendmodule\n"+
+		"module top;\n  leaf u(.x(1'b0));\n  int y = p::x;\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	// Kept: the declaration (1), the method's own argument is a different
+	// symbol (2, 3 dropped by the argument shadow) and "this.x" (3, receiver).
+	if c := got["file:///c.sv"]; len(c) != 2 || c[0] != 1 || c[1] != 3 {
+		t.Errorf("class file: want the declaration and this.x (lines 1, 3), got %v", c)
+	}
+	// The package member, the module port, and the connection are not it.
+	if o := got["file:///other.sv"]; len(o) != 0 {
+		t.Errorf("unrelated x must be dropped, got %v", o)
+	}
+}
+
+// "h.x", "C::x", "Derived::x" and "super.x" can denote the member and are kept
+// (LRM 8.5, 8.13, 8.15, 8.23).
+func TestScopedOccurrencesClassMemberKeepsPossibleReferences(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  static int x;\nendclass\nclass d extends c;\n  function void f();\n    x = 1;\n    super.x = 2;\n  endfunction\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  c h = new;\n  int x;\n  initial begin\n    h.x = 1;\n    c::x = 2;\n    d::x = 3;\n    h.arr[0].x = 4;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 13)
+	if c := got["file:///c.sv"]; len(c) != 3 || c[0] != 1 || c[1] != 5 || c[2] != 6 {
+		t.Errorf("subclass uses (inherited bare x, super.x) must stay, got %v", c)
+	}
+	// Lines 4 to 7 of m.sv: h.x, c::x, d::x and a select through an element.
+	// The module's own "int x;" (line 2) is not a use of the member.
+	m := got["file:///m.sv"]
+	want := map[int]bool{4: true, 5: true, 6: true, 7: true}
+	for _, l := range m {
+		if !want[l] {
+			t.Errorf("unexpected m.sv line %d", l)
+		}
+		delete(want, l)
+	}
+	if len(want) != 0 {
+		t.Errorf("missed m.sv uses on lines %v, got %v", want, m)
+	}
+}
+
+// Inside a subclass the inherited member is found before any enclosing
+// declaration (LRM 8.13, 23.9), so an outer same-named declaration does not
+// hide it. The same holds in an out-of-block method (LRM 8.24).
+func TestScopedOccurrencesClassMemberKeepsInheritedUseUnderOuterDeclaration(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  int x;\n  extern function void m();\nendclass\n")
+	ix.SetFile("file:///d.sv", "module w;\n  int x;\n  class d extends c;\n    function void f();\n      x = 1;\n    endfunction\n  endclass\nendmodule\n"+
+		"function void c::m();\n  x = 2;\nendfunction\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	if d := got["file:///d.sv"]; len(d) != 2 || d[0] != 4 || d[1] != 9 {
+		t.Errorf("inherited x in d.f and the out-of-block c::m must stay (lines 4, 9), got %v", d)
+	}
+}
+
+// A class that cannot derive from the target's, declaring its own x, hides
+// nothing of it (LRM 8.5); a method there is not a use.
+func TestScopedOccurrencesClassMemberDropsUnrelatedClass(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  int x;\nendclass\n")
+	ix.SetFile("file:///k.sv", "class k;\n  int x;\n  function void f();\n    x = 1;\n  endfunction\nendclass\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 6)
+	if k := got["file:///k.sv"]; len(k) != 0 {
+		t.Errorf("an unrelated class's x must be dropped, got %v", k)
+	}
+}
+
+// A name in a randomize "with" block is looked up in the object's class first
+// (LRM 18.7), so a local of the same name does not prove it is the local.
+func TestScopedOccurrencesClassMemberKeepsNameInWithBlock(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c;\n  rand int x;\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  int x;\n  c h = new;\n  initial begin\n    void'(h.randomize() with { x > 0; });\n    x = 1;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 11)
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 4 {
+		t.Errorf("only the name in the with block (line 4) may be the member, got %v", m)
+	}
+}
+
+// A parameterized class scope, "C#(8)::x", is a class qualifier (LRM 8.25),
+// and "$unit::x" is not one (LRM 3.12.1).
+func TestScopedOccurrencesClassMemberParameterizedScope(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c #(int W = 1);\n  static int x;\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  int x;\n  initial begin\n    c#(8)::x = 1;\n    $unit::x = 2;\n  end\nendmodule\n")
+	got := classMemberLines(ix, "file:///c.sv", 1, 13)
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 3 {
+		t.Errorf("only c#(8)::x (line 3) may be the member, got %v", m)
+	}
+}
+
+// A class parameter is named by "C#(.P(1))" (LRM 8.25), which the index also
+// records as a named connection, so it is kept for a parameter target.
+func TestScopedOccurrencesClassParameterKeepsNamedOverride(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///c.sv", "class c #(int P = 1);\nendclass\n")
+	ix.SetFile("file:///m.sv", "module m;\n  c #(.P(4)) h;\nendmodule\n")
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///c.sv", 0, 14, "P", "", false))
+	if m := got["file:///m.sv"]; len(m) != 1 {
+		t.Errorf("the override name must stay, got %v", m)
+	}
+}
+
+// A local declared in a function or task body is visible only in that
+// subprogram (LRM 6.21, 13.3, 23.9), so its references are the uses inside it.
+func TestScopedOccurrencesSubprogramLocalRestrictedToSubprogram(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic tmp;\n  assign tmp = 1;\n"+
+		"  function int f();\n    int tmp;\n    tmp = 2;\n    return tmp;\n  endfunction\n"+
+		"  task t();\n    int tmp;\n    tmp = 3;\n  endtask\nendmodule\n")
+	ix.SetFile("file:///b.sv", "module n;\n  function int g();\n    int tmp;\n    return tmp;\n  endfunction\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 5, 5, "tmp", "", false))
+	if a := got["file:///a.sv"]; len(a) != 3 || a[0] != 4 || a[1] != 5 || a[2] != 6 {
+		t.Errorf("expected only f's local and its uses (lines 4 to 6), got %v", a)
+	}
+	if len(got["file:///b.sv"]) != 0 {
+		t.Errorf("another file's same-named local must be excluded, got %v", got["file:///b.sv"])
+	}
+	// The module's own tmp is unaffected: it has no use inside f or t.
+	mod := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 1, 8, "tmp", "", false))
+	for _, l := range mod["file:///a.sv"] {
+		if l >= 3 {
+			t.Errorf("module tmp must not include subprogram locals, got line %d", l)
+		}
+	}
+}
+
+// A local hides a wildcard-imported package name (LRM 26.3, 23.9), so its uses
+// are not references to the package member.
+func TestScopedOccurrencesPackageMemberDropsSubprogramLocalShadow(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///pkg.sv", "package pa;\n  localparam int X = 1;\nendpackage\n")
+	ix.SetFile("file:///m.sv", "module m;\n  import pa::*;\n  localparam int A = X;\n"+
+		"  function int f();\n    int X;\n    X = 2;\n    return X;\n  endfunction\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///pkg.sv", 1, 17, "X", "", false))
+	if m := got["file:///m.sv"]; len(m) != 1 || m[0] != 2 {
+		t.Errorf("only the use on line 2 reaches pa::X, got %v", m)
+	}
+}
+
+// A non-ANSI argument is declared in the subprogram's own scope (LRM 13.3).
+func TestNonANSIArgumentResolvesInsideBody(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic a;\n  function int g;\n    input int a;\n    return a;\n  endfunction\nendmodule\n")
+	locs, ok := ix.FindDefinition("file:///a.sv", 4, 11, "a", "", false)
+	if !ok || len(locs) != 1 || locs[0].Line != 3 {
+		t.Fatalf("expected the argument on line 3, got %+v (ok=%v)", locs, ok)
+	}
+}
+
+// A prototype has no body, so it declares no locals.
+func TestPrototypeHasNoLocals(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "class c;\n  extern function int f(int a);\nendclass\n")
+	for _, d := range ix.FileDeclarations("file:///a.sv") {
+		if d.Kind == KindVariable {
+			t.Errorf("unexpected local %+v", d)
+		}
+	}
+}
+
+// A use inside a subprogram before its local of the same name is declared is
+// not provably the local (LRM 23.9), so the module's references keep it.
+func TestScopedOccurrencesKeepsUseBeforeSubprogramLocal(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///a.sv", "module m;\n  logic v;\n  function int f();\n    v = 1;\n    int v;\n    return v;\n  endfunction\nendmodule\n")
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///a.sv", 1, 8, "v", "", false))
+	a := got["file:///a.sv"]
+	if len(a) != 2 || a[0] != 1 || a[1] != 3 {
+		t.Errorf("expected the declaration and the use before the local (lines 1, 3), got %v", a)
+	}
+}
+
+// The package member's references that must stay (LRM 26.3, 26.4, 23.9), and
+// the shadow cases that must go.
+func TestScopedOccurrencesPackageMemberLRMCases(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFile("file:///pkg.sv", "package pa;\n  localparam int X = 1;\n  function int g();\n    return X;\n  endfunction\nendpackage\n")
+	// Module-local parameter hides a wildcard import (LRM 26.3): dropped.
+	ix.SetFile("file:///hide.sv", "module hide;\n  import pa::*;\n  localparam int X = 2;\n  localparam int A = X;\nendmodule\n")
+	// An explicit import names the member (LRM 26.3): kept.
+	ix.SetFile("file:///explicit.sv", "module explicit;\n  import pa::X;\n  localparam int B = X;\nendmodule\n")
+	// A port X hides the import, but the qualified use still reaches the member (LRM 26.4).
+	ix.SetFile("file:///both.sv", "module both(input int X);\n  import pa::*;\n  localparam int C = pa::X;\n  localparam int D = X;\nendmodule\n")
+	// A file reaching the package only through `include has no local X: kept.
+	ix.SetFile("file:///inc.sv", "`include \"pkg.sv\"\nmodule inc;\n  localparam int E = X;\nendmodule\n")
+
+	got := pkgMemberLines(ix.ScopedOccurrences("file:///pkg.sv", 1, 17, "X", "", false))
+	if p := got["file:///pkg.sv"]; len(p) != 2 || p[0] != 1 || p[1] != 3 {
+		t.Errorf("use inside a package function must stay (lines 1, 3), got %v", p)
+	}
+	if h := got["file:///hide.sv"]; len(h) != 0 {
+		t.Errorf("a local hiding the wildcard import must be dropped, got %v", h)
+	}
+	if e := got["file:///explicit.sv"]; len(e) != 2 {
+		t.Errorf("explicit import and its use must stay, got %v", e)
+	}
+	if b := got["file:///both.sv"]; len(b) != 1 || b[0] != 2 {
+		t.Errorf("only pa::X (line 2) reaches the member, got %v", b)
+	}
+	if i := got["file:///inc.sv"]; len(i) != 1 {
+		t.Errorf("an unresolved bare use must stay, got %v", i)
+	}
+}
+
+// A reference file is scanned under its own macros, so its conditional code
+// follows its own build, and the design's files keep theirs (LRM 22.6).
+func TestReferenceFileUsesItsOwnMacros(t *testing.T) {
+	ix := NewIndex()
+	ix.SetInitialMacros(map[string]string{"ASIC": ""})
+	ix.SetFileScope("file:///fpga.sv", FileScope{Macros: map[string]string{"PROTOTYPE": ""}, Reference: true})
+	src := "`ifdef PROTOTYPE\ninterface only_fpga; endinterface\n`endif\n`ifdef ASIC\nmodule only_asic; endmodule\n`endif\n"
+	ix.SetFile("file:///fpga.sv", src)
+	ix.SetFile("file:///design.sv", src)
+
+	if got := ix.FileDeclarations("file:///fpga.sv"); len(got) != 1 || got[0].Name != "only_fpga" {
+		t.Errorf("the reference file sees PROTOTYPE and not ASIC, got %+v", got)
+	}
+	if got := ix.FileDeclarations("file:///design.sv"); len(got) != 1 || got[0].Name != "only_asic" {
+		t.Errorf("the design file keeps its own macros, got %+v", got)
+	}
+	// A rescan keeps the scope.
+	ix.SetFile("file:///fpga.sv", src)
+	if got := ix.FileDeclarations("file:///fpga.sv"); len(got) != 1 || got[0].Name != "only_fpga" {
+		t.Errorf("a rescan must keep the file's macros, got %+v", got)
+	}
+}
+
+// The semantic model and everything built on a Snapshot never see a reference
+// file, and changing one does not look like a change to the design.
+func TestSnapshotOmitsReferenceFiles(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFileScope("file:///ref.sv", FileScope{Reference: true})
+	ix.SetFile("file:///design.sv", "module m; endmodule\n")
+	gen := ix.ASTGeneration()
+	ix.SetFile("file:///ref.sv", "module r; endmodule\n")
+
+	snap := ix.Snapshot()
+	if len(snap.Files) != 1 || snap.Files[0].Path != "file:///design.sv" {
+		t.Errorf("got %d files, want only the design's", len(snap.Files))
+	}
+	if ix.ASTGeneration() != gen {
+		t.Errorf("a reference file changed the AST generation")
+	}
+	if !ix.IsReference("file:///ref.sv") || ix.IsReference("file:///design.sv") {
+		t.Errorf("IsReference is wrong")
+	}
+}
+
+// A name declared only in a reference file resolves, and the design's own
+// declaration wins where both exist (the "in_Fpga" shape).
+func TestReferenceFileFillsGapsOnly(t *testing.T) {
+	ix := NewIndex()
+	ix.SetFileScope("file:///fpga/in_Fpga.sv", FileScope{Reference: true})
+	ix.SetFileScope("file:///fpga/shared.sv", FileScope{Reference: true})
+	ix.SetFile("file:///fpga/in_Fpga.sv", "interface in_Fpga;\nendinterface\n")
+	ix.SetFile("file:///fpga/shared.sv", "module shared;\nendmodule\n")
+	ix.SetFile("file:///asic/shared.sv", "module shared;\nendmodule\n")
+	ix.SetFile("file:///asic/top.sv", "module top(\n  in_Fpga uin_Fpga,\n  input logic a);\n  shared u();\nendmodule\n")
+
+	locs, ok := ix.FindDefinition("file:///asic/top.sv", 1, 4, "in_Fpga", "", false)
+	if !ok || len(locs) != 1 || locs[0].URI != "file:///fpga/in_Fpga.sv" {
+		t.Fatalf("in_Fpga must resolve to the reference file, got %+v (ok=%v)", locs, ok)
+	}
+	locs, ok = ix.FindDefinition("file:///asic/top.sv", 3, 3, "shared", "", false)
+	if !ok || len(locs) != 1 || locs[0].URI != "file:///asic/shared.sv" {
+		t.Fatalf("the design's shared must win, got %+v (ok=%v)", locs, ok)
+	}
+}
+
+// A header only a reference file includes is not "included" on the design's
+// account, so the design's own copy of the model is unaffected.
+func TestIncludedIgnoresReferenceIncluders(t *testing.T) {
+	ix := NewIndex()
+	factory := func() IncludeResolver {
+		return &stubResolver{files: map[string]string{"defs.svh": "typedef int t;\n"}}
+	}
+	ix.SetFileScope("file:///ref.sv", FileScope{Reference: true, IncludeFactory: factory})
+	ix.SetFile("file:///ref.sv", "`include \"defs.svh\"\nmodule r; endmodule\n")
+	ix.SetFile("file:///defs.svh", "typedef int t;\n")
+	if got := ix.Snapshot().Included["file:///defs.svh"]; len(got) != 0 {
+		t.Errorf("a reference includer does not hold the header's text for the design, got %v", got)
 	}
 }

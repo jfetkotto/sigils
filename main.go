@@ -8,7 +8,6 @@ import (
 	"github.com/tliron/commonlog"
 	commonlogslog "github.com/tliron/commonlog/slog"
 	protocol "github.com/tliron/glsp/protocol_3_16"
-	"github.com/tliron/glsp/server"
 
 	"github.com/jfetkotto/sigils/internal/initcmd"
 	"github.com/jfetkotto/sigils/internal/lspserver"
@@ -42,34 +41,30 @@ func main() {
 	// for that one request instead of killing the server -- neither glsp
 	// nor its jsonrpc2 transport recovers on its own; see lspserver.Guard.
 	handler := &protocol.Handler{
-		Initialize:                    lspserver.Guard(log, srv.Initialize),
-		Initialized:                   lspserver.GuardNotify(log, srv.Initialized),
-		Shutdown:                      lspserver.GuardShutdown(log, srv.Shutdown),
-		SetTrace:                      lspserver.GuardNotify(log, srv.SetTrace),
-		TextDocumentDidOpen:           lspserver.GuardNotify(log, srv.TextDocumentDidOpen),
-		TextDocumentDidChange:         lspserver.GuardNotify(log, srv.TextDocumentDidChange),
-		TextDocumentDidClose:          lspserver.GuardNotify(log, srv.TextDocumentDidClose),
-		TextDocumentDefinition:        lspserver.Guard(log, srv.TextDocumentDefinition),
-		TextDocumentDeclaration:       lspserver.Guard(log, srv.TextDocumentDeclaration),
-		TextDocumentCompletion:        lspserver.Guard(log, srv.TextDocumentCompletion),
-		TextDocumentSignatureHelp:     lspserver.Guard(log, srv.TextDocumentSignatureHelp),
-		TextDocumentDocumentSymbol:    lspserver.Guard(log, srv.TextDocumentDocumentSymbol),
-		TextDocumentFoldingRange:      lspserver.Guard(log, srv.TextDocumentFoldingRange),
-		WorkspaceSymbol:               lspserver.Guard(log, srv.WorkspaceSymbol),
-		TextDocumentHover:             lspserver.Guard(log, srv.TextDocumentHover),
-		TextDocumentDocumentHighlight: lspserver.Guard(log, srv.TextDocumentDocumentHighlight),
-		TextDocumentReferences:        lspserver.Guard(log, srv.TextDocumentReferences),
-		TextDocumentRename:            lspserver.Guard(log, srv.TextDocumentRename),
+		Initialize:                     lspserver.Guard(log, srv.Initialize),
+		Initialized:                    lspserver.GuardNotify(log, srv.Initialized),
+		Shutdown:                       lspserver.GuardShutdown(log, srv.Shutdown),
+		SetTrace:                       lspserver.GuardNotify(log, srv.SetTrace),
+		TextDocumentDidOpen:            lspserver.GuardNotify(log, srv.TextDocumentDidOpen),
+		TextDocumentDidChange:          lspserver.GuardNotify(log, srv.TextDocumentDidChange),
+		TextDocumentDidClose:           lspserver.GuardNotify(log, srv.TextDocumentDidClose),
+		TextDocumentDefinition:         lspserver.Guard(log, srv.TextDocumentDefinition),
+		TextDocumentDeclaration:        lspserver.Guard(log, srv.TextDocumentDeclaration),
+		TextDocumentCompletion:         lspserver.Guard(log, srv.TextDocumentCompletion),
+		TextDocumentSignatureHelp:      lspserver.Guard(log, srv.TextDocumentSignatureHelp),
+		TextDocumentDocumentSymbol:     lspserver.Guard(log, srv.TextDocumentDocumentSymbol),
+		TextDocumentFoldingRange:       lspserver.Guard(log, srv.TextDocumentFoldingRange),
+		WorkspaceSymbol:                lspserver.Guard(log, srv.WorkspaceSymbol),
+		TextDocumentHover:              lspserver.Guard(log, srv.TextDocumentHover),
+		TextDocumentDocumentHighlight:  lspserver.Guard(log, srv.TextDocumentDocumentHighlight),
+		TextDocumentReferences:         lspserver.Guard(log, srv.TextDocumentReferences),
+		TextDocumentRename:             lspserver.Guard(log, srv.TextDocumentRename),
+		TextDocumentSemanticTokensFull: lspserver.Guard(log, srv.TextDocumentSemanticTokensFull),
 	}
-
-	glspServer := server.NewServer(handler, lspserver.ServerName, false)
 
 	// stdout is exclusively the JSON-RPC channel from here on; all logging
 	// goes through commonlog to stderr (or -log-file) instead.
-	if err := glspServer.RunStdio(); err != nil {
-		log.Errorf("server error: %v", err)
-		os.Exit(1)
-	}
+	lspserver.Serve(handler, stdio{})
 
 	// glsp doesn't manage the exit-notification process-exit-code
 	// convention itself: the LSP spec says exit should be 0 if shutdown
@@ -78,4 +73,16 @@ func main() {
 		os.Exit(0)
 	}
 	os.Exit(1)
+}
+
+// stdio is the stream to the client.
+type stdio struct{}
+
+func (stdio) Read(p []byte) (int, error)  { return os.Stdin.Read(p) }
+func (stdio) Write(p []byte) (int, error) { return os.Stdout.Write(p) }
+func (stdio) Close() error {
+	if err := os.Stdin.Close(); err != nil {
+		return err
+	}
+	return os.Stdout.Close()
 }

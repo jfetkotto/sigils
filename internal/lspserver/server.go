@@ -13,6 +13,7 @@ import (
 	"github.com/tliron/glsp"
 
 	"github.com/jfetkotto/sigils/internal/document"
+	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
@@ -21,12 +22,22 @@ import (
 // Beyond what glsp's protocol.Handler already manages (initialize/shutdown
 // gating), it tracks: whether shutdown preceded exit (for the process exit
 // code), the resolved workspace root/config/discoverer, the declaration
-// index that backs goto-definition, and the cancel func for the background
-// indexing/file-watching goroutine started at Initialize.
+// index that backs goto-definition, the semantic service (sem) and the
+// debounced semantic diagnostics pass that publishes its results (semDiags
+// and its timers), the debounced macro rescan, and the cancel func for the
+// background indexing/file-watching goroutine started at Initialize.
 type Server struct {
 	log   commonlog.Logger
 	docs  *document.Store
 	index *sv.Index
+	// includes remembers where includes were found and their text, between scans.
+	includes *includeCache
+	// sem is the semantic service over svparse's semantic model. It answers
+	// what names and expressions mean (types, widths, constant values) for
+	// hover, runs the semantic, elaboration and lint diagnostics, answers
+	// definition, references and rename when semanticNavigation is on, and
+	// produces the semantic tokens.
+	sem *semantic.Service
 
 	mu               sync.Mutex
 	root             string
@@ -47,7 +58,31 @@ type Server struct {
 
 	// published records, per URI, the diagnostics last sent to the client,
 	// so an unchanged list isn't sent again. See diagnosticsChanged.
-	published map[string][]sv.Diagnostic
+	published map[string][]shownDiagnostic
+
+	// semDiags holds the semantic diagnostics last computed, by file; guarded
+	// by mu. semTimer debounces recomputing them after the index changes (see
+	// scheduleSemantic), semanticDebounce is its delay, and semanticDone, if
+	// set, is called after each recomputation so a test can wait for it.
+	semDiags         map[string][]shownDiagnostic
+	semTimer         *time.Timer
+	semanticDebounce time.Duration
+	semanticDone     func()
+
+	// The semantic pass has two forms (see refreshSemantic): a full one over
+	// the workspace and a scoped one over the files changed since the last
+	// pass. semDirty holds those files; semLastFull is how long the last full
+	// pass took, and the scoped form is used once that exceeds semScopedAfter;
+	// semFullTimer brings the full pass back semFullDelay after the last edit
+	// (semFullPending says it is armed), semForceFull makes the next pass full.
+	semDirty       map[string]bool
+	semLastFull    time.Duration
+	semHaveFull    bool
+	semForceFull   bool
+	semFullPending bool
+	semFullTimer   *time.Timer
+	semFullDelay   time.Duration
+	semScopedAfter time.Duration
 
 	// tokMu guards tokens, the lexed form of each open document -- see
 	// tokensFor.
@@ -56,6 +91,19 @@ type Server struct {
 
 	// watchDebounce is set once by NewServer -- see defaultWatchDebounce.
 	watchDebounce time.Duration
+	// macroTimer brings files up to date macroDebounce after a `define
+	// changes (see scheduleMacros); macroDone, if set, is called when it has.
+	macroTimer    *time.Timer
+	macroDebounce time.Duration
+	macroDone     func()
+
+	// includerTimers holds, by includer URI, the rescan scheduleIncluder has
+	// waiting after an edit to a header it includes; guarded by mu.
+	// includerDone, if set, is called after each such rescan.
+	includerTimers   map[string]*time.Timer
+	includerDebounce time.Duration
+	includerDone     func()
+
 	// watchArmed, if set, is called each time watchFiles has registered all
 	// of its directories, so a test can wait for that instead of sleeping.
 	watchArmed func()
@@ -64,15 +112,32 @@ type Server struct {
 // NewServer returns a Server with an empty index, logging to log. Nothing
 // is indexed until Initialize runs.
 func NewServer(log commonlog.Logger) *Server {
-	return &Server{
+	index := sv.NewIndex()
+	sem := semantic.New(func() semantic.Snapshot { snap := index.Snapshot(); return semantic.Snapshot(snap) })
+	sem.SetGeneration(index.ASTGeneration)
+	s := &Server{
 		log:       log,
 		docs:      document.NewStore(),
-		index:     sv.NewIndex(),
-		published: make(map[string][]sv.Diagnostic),
-		tokens:    make(map[string]cachedTokens),
+		index:     index,
+		sem:       sem,
+		includes:  newIncludeCache(),
+		published: make(map[string][]shownDiagnostic),
+		semDiags:  make(map[string][]shownDiagnostic),
+
+		semanticDebounce: defaultSemanticDebounce,
+		semDirty:         make(map[string]bool),
+		semFullDelay:     defaultSemanticFullDelay,
+		semScopedAfter:   defaultScopedAfter,
+		tokens:           make(map[string]cachedTokens),
 
 		watchDebounce: defaultWatchDebounce,
+		macroDebounce: defaultMacroDebounce,
+
+		includerTimers:   make(map[string]*time.Timer),
+		includerDebounce: defaultIncluderDebounce,
 	}
+	index.OnStaleMacros(s.scheduleMacros)
+	return s
 }
 
 // ShutdownReceived reports whether a shutdown request has been handled,

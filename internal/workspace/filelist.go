@@ -68,13 +68,7 @@ func (d *FilelistDiscoverer) Roots(ctx context.Context) ([]Root, error) {
 // A cancelled ctx stops the walk between filelist lines and returns
 // ctx.Err(), leaving what the previous call captured in place.
 func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile, error) {
-	st := &discoveryState{
-		seenFilelists:   make(map[string]bool),
-		seenSources:     make(map[string]bool),
-		seenIncludeDirs: make(map[string]bool),
-		defines:         make(map[string]string),
-	}
-
+	st := newDiscoveryState()
 	for _, rel := range d.cfg.Filelists {
 		d.expand(ctx, filepath.Join(root.Path, rel), st)
 	}
@@ -86,13 +80,50 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 	for p := range st.seenFilelists {
 		visited = append(visited, p)
 	}
+	files := st.files
+
+	// Each reference filelist is walked with a state of its own, so its
+	// defines and include directories stay with its files. A file the main
+	// view already has, or an earlier reference filelist reached, is not
+	// added again.
+	seen := maps.Clone(st.seenSources)
+	for _, rel := range d.cfg.ReferenceFilelists {
+		ref := newDiscoveryState()
+		d.expand(ctx, filepath.Join(root.Path, rel), ref)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		for p := range ref.seenFilelists {
+			if !slices.Contains(visited, p) {
+				visited = append(visited, p)
+			}
+		}
+		for _, f := range ref.files {
+			if seen[f.ResolvedPath] {
+				continue
+			}
+			seen[f.ResolvedPath] = true
+			f.Reference, f.Defines, f.IncludeDirs = true, ref.defines, ref.includeDirs
+			files = append(files, f)
+		}
+	}
+
 	d.mu.Lock()
 	d.visited = visited
 	d.includeDirs = st.includeDirs
 	d.defines = st.defines
 	d.mu.Unlock()
 
-	return st.files, nil
+	return files, nil
+}
+
+func newDiscoveryState() *discoveryState {
+	return &discoveryState{
+		seenFilelists:   make(map[string]bool),
+		seenSources:     make(map[string]bool),
+		seenIncludeDirs: make(map[string]bool),
+		defines:         make(map[string]string),
+	}
 }
 
 // IncludeDirs returns the +incdir+ directories captured during the last
@@ -114,9 +145,8 @@ func (d *FilelistDiscoverer) Defines() map[string]string {
 
 // discoveryState accumulates everything one Files() call discovers across
 // its recursive expand calls -- bundled into one struct rather than passed
-// as several separate parameters, now that expand needs to thread through
-// +incdir+/+define+ capture alongside the file/filelist dedup sets it
-// already tracked.
+// as several separate parameters, since expand threads
+// +incdir+/+define+ capture through alongside the file/filelist dedup sets.
 type discoveryState struct {
 	seenFilelists   map[string]bool
 	seenSources     map[string]bool
@@ -183,7 +213,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 		line = os.ExpandEnv(line)
 
 		entry := line
-		treatAsFilelist := false
+		treatAsFilelist, library := false, false
 		if arg, ok := flagArg(line, "-f"); ok {
 			entry, treatAsFilelist = arg, true
 		} else if arg, ok := flagArg(line, "-F"); ok {
@@ -193,7 +223,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 			// resolve filelist-relative here, like every other entry.
 			entry, treatAsFilelist = arg, true
 		} else if arg, ok := flagArg(line, "-v"); ok {
-			entry = arg // a library file is still Verilog source: index it
+			entry, library = arg, true // a library file is still Verilog source: index it
 		} else if arg, ok := plusArg(line, "+incdir+"); ok {
 			d.recordIncludeDirs(arg, dir, st)
 			continue
@@ -225,7 +255,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 			continue
 		}
 		st.seenSources[entryResolved] = true
-		st.files = append(st.files, SourceFile{LogicalPath: entry, ResolvedPath: entryResolved})
+		st.files = append(st.files, SourceFile{LogicalPath: entry, ResolvedPath: entryResolved, Library: library})
 	}
 	if err := scanner.Err(); err != nil {
 		d.warnf("error reading filelist %s: %s", path, err)

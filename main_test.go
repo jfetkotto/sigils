@@ -807,11 +807,14 @@ func TestInitSubcommandWritesAConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cfg struct{ Filelists []string }
+	var cfg struct {
+		Filelists []string
+		Lint      struct{ Rules map[string]string }
+	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.Filelists) != 1 || cfg.Filelists[0] != "files.f" {
+	if len(cfg.Filelists) != 1 || cfg.Filelists[0] != "files.f" || len(cfg.Lint.Rules) < 15 {
 		t.Fatalf("got %+v", cfg)
 	}
 	// A second run refuses to overwrite.

@@ -5,7 +5,7 @@ import "slices"
 // topK collects the limit smallest items under cmp, without ever holding
 // more than limit of them.
 //
-// The symbol queries it backs (CompleteSymbols, WorkspaceSymbols) are
+// The symbol queries it backs (CompleteSymbolsAt, WorkspaceSymbols) are
 // answered from a truncated, sorted prefix: the client is shown the first
 // 200 or 500 results and narrows its query to reach the rest. Producing
 // that by materializing every match, sorting the lot, and slicing the front

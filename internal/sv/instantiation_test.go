@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	svtoken "github.com/jfetkotto/svparse/token"
+	svtoken "github.com/jfetkotto/svparse/v2/token"
 )
 
 func TestInstantiationContextAtInsideEmptyParens(t *testing.T) {
@@ -75,9 +75,9 @@ func TestInstantiationContextAtRequiresTwoIdentifiersBeforeParen(t *testing.T) {
 }
 
 func TestInstantiationContextAtParameterOverrides(t *testing.T) {
-	// "my_mod #(.W(4)) u0 (" -- the dominant shape in real RTL. Previously
-	// the closing ')' of the override list sat where the module-type
-	// identifier was expected, so this returned ok=false entirely.
+	// "my_mod #(.W(4)) u0 (" -- the dominant shape in real RTL. The closing
+	// ')' of the override list sits where a naive scan expects the
+	// module-type identifier, which must not make this return ok=false.
 	text := "module top;\n  my_mod #(.W(4)) u0 (\n  );\nendmodule\n"
 	name, connected, ok := InstantiationContextAt(text, 2, 2)
 	if !ok || name != "my_mod" {
@@ -232,9 +232,10 @@ func TestIncludePathInIgnoresACursorElsewhere(t *testing.T) {
 }
 
 func TestIncludePathInReportsAMacroArgumentAsUnanswerable(t *testing.T) {
-	// "`include `PATH_MACRO" -- svparse doesn't expand a macro-built include
-	// path, so there's no path to hand back, but the cursor IS on a directive
-	// and must not fall through to resolving "PATH_MACRO" as an identifier.
+	// "`include `PATH_MACRO" -- the path is only known after preprocessing and
+	// this lookup only lexes, so there is none to hand back, but the cursor IS
+	// on a directive and must not fall through to resolving "PATH_MACRO" as an
+	// identifier.
 	toks := Lex("`include `PATH_MACRO\n")
 	path, inDirective, ok := IncludePathIn(toks, 0, 3)
 	if !inDirective || ok || path != "" {

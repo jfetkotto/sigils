@@ -8,11 +8,14 @@ import (
 	"sync/atomic"
 
 	"github.com/jfetkotto/sigils/internal/document"
+	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // buildIndex enumerates every source file the given discoverer resolves
-// and scans each for declarations, returning what it found so the caller
+// and scans each for declarations, occurrences and the parse tree. It also
+// registers the reference files' scopes and builds the shared macro unit
+// (shareMacros). It returns the discovered file list so the caller
 // can arm file watches against the same set. It's kicked off in the
 // background from Initialize -- a real company workspace's file set can be
 // large enough that blocking the LSP handshake on it would hang the
@@ -43,14 +46,35 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	}
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
-		s.index.SetIncludeResolverFactory(newIncludeResolverFactory(fp.IncludeDirs()))
+		s.includes.Invalidate()
+		s.index.SetIncludeResolverFactory(newBufferedIncludeResolverFactory(fp.IncludeDirs(), s.includes, s.openText))
 		s.index.SetInitialMacros(fp.Defines())
 	} else {
 		s.index.SetIncludeResolverFactory(nil)
 		s.index.SetInitialMacros(nil)
 	}
 
-	// Reading and scanning are per-file independent, so fan out across
+	// A reference file is scanned under the macros and include directories of
+	// the filelist that reached it, and stays out of the semantic model; see
+	// sv.FileScope.
+	s.index.ClearFileScopes()
+	references := 0
+	for _, file := range all {
+		if file.Reference {
+			references++
+			s.index.SetFileScope(pathToURI(file.LogicalPath), sv.FileScope{
+				Macros:         file.Defines,
+				IncludeFactory: newBufferedIncludeResolverFactory(file.IncludeDirs, s.includes, s.openText),
+				Reference:      true,
+			})
+		}
+	}
+
+	// The design's files share macros, which has to be worked out in order
+	// before they are scanned.
+	s.shareMacros(discoverer, all)
+
+	// Reading and scanning are then per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
 	// noticeably slow. On cancellation the returned file list can exceed
 	// what was actually indexed, which is fine because cancellation only
@@ -81,7 +105,11 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		indexed.Add(1)
 	})
 
-	s.log.Infof("indexed %d source file(s)", indexed.Load())
+	if references > 0 {
+		s.log.Infof("indexed %d source file(s) (%d from reference filelists)", indexed.Load(), references)
+	} else {
+		s.log.Infof("indexed %d source file(s)", indexed.Load())
+	}
 	return all
 }
 
@@ -90,8 +118,8 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 // bulk rescan (startup indexing, include discovery, the watcher's
 // debounced batch and the cascade after a header save) goes through it:
 // each file's read and scan is independent of the others, Index.SetFile is
-// thread-safe, and its tokenize pass (the expensive part) runs before it
-// takes the index lock.
+// thread-safe, and its preprocess, parse and adapt pass (the expensive part)
+// runs before it takes the index lock.
 //
 // Cancelling ctx stops new calls from starting, so Shutdown never has to
 // wait out a full pass; calls already running finish.

@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/jfetkotto/sigils/internal/document"
 	"github.com/jfetkotto/sigils/internal/workspace"
@@ -212,10 +211,10 @@ func TestScanIncludeDiscoveredFilesDoesNotOverwriteOpenBufferOccurrences(t *test
 
 	s.rebuildIndex(context.Background(), d, nil)
 
-	if locs := s.index.Occurrences("buffer_only_ref"); len(locs) == 0 {
+	if locs := s.index.ScopedOccurrences(defsURI, 0, 0, "buffer_only_ref", "", false); len(locs) == 0 {
 		t.Fatalf("expected the open buffer's own occurrence data for defs.svh to survive the rebuild")
 	}
-	if locs := s.index.Occurrences("disk_only_ref"); len(locs) != 0 {
+	if locs := s.index.ScopedOccurrences(defsURI, 0, 0, "disk_only_ref", "", false); len(locs) != 0 {
 		t.Fatalf("expected the on-disk content to NOT overwrite the open buffer's occurrence data, got %+v", locs)
 	}
 }
@@ -276,8 +275,8 @@ func TestBuildIndexWiresIncludeDirsFromFilelistProvider(t *testing.T) {
 	// path alone), defs.svh here lives under a separate incdir -- the only
 	// way this resolves is if buildIndex wires the resolver from
 	// IncludeDirs() *after* Files() has populated it, not before. This is
-	// the regression guard for that exact ordering bug (caught originally
-	// by the slower end-to-end test against a real FilelistDiscoverer).
+	// the regression guard for that ordering (also covered by the slower
+	// end-to-end test against a real FilelistDiscoverer).
 	dir := t.TempDir()
 	topPath := filepath.Join(dir, "top.sv")
 	incDir := filepath.Join(dir, "common")
@@ -431,29 +430,25 @@ func TestRebuildIndexDropsIncludeDiscoveredFileOnceIncludeIsRemoved(t *testing.T
 func TestScanOpenBufferConvergesOnTheNewestText(t *testing.T) {
 	s := newTestServer()
 	const uri = "file:///top.sv"
-	s.docs.Open(document.URI(uri), "systemverilog", 1, "module first_name;\nendmodule\n")
+	// The first text has a syntax error (no endmodule), so indexing it
+	// publishes diagnostics, and that publish runs between scanOpenBuffer's
+	// write and its re-read. The edit is applied from inside it, so it lands
+	// mid-scan every time instead of whenever a goroutine happens to run.
+	s.docs.Open(document.URI(uri), "systemverilog", 1, "module first_name;\n")
 
-	// Simulate the edit landing mid-scan: the store is updated once, from
-	// another goroutine, while scanOpenBuffer is running.
 	var once sync.Once
-	go func() {
+	s.setNotify(func(string, any) {
 		once.Do(func() {
 			s.docs.ApplyFullChange(document.URI(uri), 2, "module second_name;\nendmodule\n")
 		})
-	}()
+	})
 
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		s.scanOpenBuffer(uri)
-		doc, _ := s.docs.Get(document.URI(uri))
-		if doc.Version == 2 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("the simulated edit never landed")
-		}
+	if !s.scanOpenBuffer(uri) {
+		t.Fatal("document should be open")
 	}
-
+	if doc, _ := s.docs.Get(document.URI(uri)); doc.Version != 2 {
+		t.Fatal("the simulated edit never landed mid-scan")
+	}
 	if _, ok := s.index.Lookup("second_name"); !ok {
 		t.Fatalf("index did not converge on the newest text")
 	}

@@ -63,8 +63,8 @@ func TestFilelistDiscovererExpandsNestedFilelist(t *testing.T) {
 
 func TestFilelistDiscovererStripsTrailingComment(t *testing.T) {
 	// A per-entry trailing "// comment" (a common VCS-style filelist
-	// convention) must not glue onto the path -- previously it did,
-	// EvalSymlinks failed, and the file was silently dropped from the
+	// convention) must not glue onto the path -- if it did, EvalSymlinks
+	// would fail and the file would be silently dropped from the
 	// workspace view (a log warning only).
 	root := t.TempDir()
 	abc := filepath.Join(root, "abc")
@@ -459,8 +459,8 @@ func TestFilelistDiscovererStopsWhenCancelled(t *testing.T) {
 	}
 }
 
-// A line past bufio's default 64 KiB token limit used to end the scan,
-// dropping every entry after it.
+// A line past bufio's default 64 KiB token limit must not end the scan and
+// drop every entry after it.
 func TestFilelistDiscovererReadsPastAVeryLongLine(t *testing.T) {
 	root := t.TempDir()
 	long := "+define+" + strings.Repeat("X", 200<<10)
@@ -471,5 +471,56 @@ func TestFilelistDiscovererReadsPastAVeryLongLine(t *testing.T) {
 	files, err := d.Files(context.Background(), Root{Path: root})
 	if err != nil || len(files) != 1 {
 		t.Fatalf("Files = %v, %v; want a.sv", files, err)
+	}
+}
+
+// A reference filelist keeps its own +define+ and +incdir+: the files it reaches
+// carry them, and the main view's Defines() and IncludeDirs() do not.
+func TestFilelistDiscovererReferenceFilelistsKeepTheirOwnDefines(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "asic", "top.f"), "+define+ASIC\n+incdir+inc\ncore.sv\nshared.sv\n")
+	writeFile(t, filepath.Join(root, "asic", "core.sv"), "module core; endmodule")
+	writeFile(t, filepath.Join(root, "asic", "shared.sv"), "module shared; endmodule")
+	writeFile(t, filepath.Join(root, "fpga", "top.f"), "+define+PROTOTYPE\n+incdir+finc\nfpga_if.sv\n../asic/shared.sv\n")
+	writeFile(t, filepath.Join(root, "fpga", "fpga_if.sv"), "interface fpga_if; endinterface")
+	writeFile(t, filepath.Join(root, "other", "top.f"), "+define+OTHER\nfpga_if.sv\nonly_other.sv\n")
+	writeFile(t, filepath.Join(root, "other", "fpga_if.sv"), "interface fpga_if; endinterface")
+	writeFile(t, filepath.Join(root, "other", "only_other.sv"), "module only_other; endmodule")
+
+	cfg := Config{Filelists: []string{"asic/top.f"}, ReferenceFilelists: []string{"fpga/top.f", "other/top.f"}}
+	d := NewFilelistDiscoverer(Root{Path: root}, cfg, func(msg string) { t.Fatalf("unexpected warning: %s", msg) })
+	files, err := d.Files(context.Background(), Root{Path: root})
+	if err != nil {
+		t.Fatalf("Files: %v", err)
+	}
+
+	byName := map[string]SourceFile{}
+	for _, f := range files {
+		byName[filepath.Base(f.LogicalPath)] = f
+	}
+	if len(files) != 5 {
+		t.Fatalf("want core, shared, fpga_if, fpga_if (other), only_other: got %+v", files)
+	}
+	if byName["core.sv"].Reference || byName["shared.sv"].Reference {
+		t.Errorf("a file the main view reaches stays in it: %+v", byName)
+	}
+	if f := byName["only_other.sv"]; !f.Reference || f.Defines["OTHER"] != "" || len(f.Defines) != 1 {
+		t.Errorf("only_other.sv should carry its own defines: %+v", f)
+	}
+	var fpga SourceFile
+	for _, f := range files {
+		if filepath.Base(filepath.Dir(f.LogicalPath)) == "fpga" {
+			fpga = f
+		}
+	}
+	if _, ok := fpga.Defines["PROTOTYPE"]; !ok || !fpga.Reference || len(fpga.IncludeDirs) != 1 {
+		t.Errorf("fpga_if.sv should carry PROTOTYPE and its incdir: %+v", fpga)
+	}
+	if _, leaked := d.Defines()["PROTOTYPE"]; leaked || len(d.Defines()) != 1 || len(d.IncludeDirs()) != 1 {
+		t.Errorf("the main view's defines and incdirs must not include the reference ones: %v %v", d.Defines(), d.IncludeDirs())
+	}
+	visited := d.VisitedFilelists()
+	if len(visited) != 3 {
+		t.Errorf("reference filelists must be watched too, visited %v", visited)
 	}
 }
