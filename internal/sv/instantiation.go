@@ -290,8 +290,8 @@ func InstantiationParamNameIn(toks Tokens, line int, word string, wordStart int)
 // answer or none.
 //
 // ok is false with inDirective true when the directive's argument isn't a
-// plain string literal: an `include `PATH_MACRO, which svparse's preprocessor
-// doesn't expand (a documented limitation), or the angle-bracket form.
+// plain string literal: an `include `PATH_MACRO, whose path is only known after
+// preprocessing and this lookup only lexes, or the angle-bracket form.
 //
 // Located by token span, not by line alone, so more than one directive on a
 // line stays correct.

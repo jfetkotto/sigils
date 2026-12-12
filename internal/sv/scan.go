@@ -970,9 +970,8 @@ func enumMemberTexts(members []ast.EnumMember) (labels, values []string) {
 
 // occurrencesFromSVParseTokens collects every identifier-like token
 // (KindIdent, KindKeyword, and KindSystemIdent -- e.g. "$display") as an
-// Occurrence. Keywords are included deliberately, matching this package's
-// prior tokenizer, which never distinguished them from identifiers at the
-// lexical level -- an unrestrained ScopedOccurrences query on a word like
+// Occurrence. Keywords are included deliberately, as they are not told apart
+// from identifiers at the lexical level -- an unrestrained ScopedOccurrences query on a word like
 // "module" simply won't resolve to any Declaration and so is harmless.
 // Identical identifier text within one file (a signal like "clk" might be
 // referenced hundreds of times) is interned to a single string so storing
@@ -1133,7 +1132,7 @@ func IsIdentifier(name string) bool {
 }
 
 // IsKeyword reports whether name is one of SystemVerilog's reserved words
-// (IEEE 1800-2017 Annex B.6). It wraps svparse/token's own Keywords map
+// (IEEE 1800-2023 Annex B). It wraps svparse/token's own Keywords map
 // (the same pattern UTF16Len uses) so there is one keyword table, and
 // lspserver guards against renaming a keyword occurrence with it --
 // ScopedOccurrences deliberately

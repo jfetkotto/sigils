@@ -354,18 +354,12 @@ extern function void proto();
 }
 
 func TestScanDeclarationsMismatchedEndKeywordEndsTheContainerEarly(t *testing.T) {
-	// Unlike this package's prior scanner (which tracked a real container
-	// stack and skipped any end-keyword not matching the innermost open
-	// entry, so a later correct "endmodule" would still close top),
-	// svparse's parser stops a container's body at the first *any*
-	// recognized end keyword it doesn't expect, leaving it unconsumed for
-	// the caller rather than searching further for a matching one -- so
-	// top closes early, at the mismatched "endclass" on line 1, not the
-	// real "endmodule" on line 2. A deliberate, documented difference in
-	// this specific recovery edge case (a stray wrong end-keyword
-	// followed by the correct one, most likely to occur transiently
-	// mid-edit) -- not a crash, not silently wrong, just a less precise
-	// End position than the old scanner gave here.
+	// svparse's parser stops a container's body at the first *any* recognized
+	// end keyword it doesn't expect, leaving it unconsumed for the caller
+	// rather than searching further for a matching one, so top closes early,
+	// at the mismatched "endclass" on line 1, not the real "endmodule" on line
+	// 2. A stray wrong end-keyword followed by the correct one is most likely
+	// to occur transiently mid-edit, and costs only a less precise End.
 	src := `module top;
 endclass
 endmodule
@@ -735,10 +729,9 @@ func TestOccurrencesFromTokensInternsRepeatedNames(t *testing.T) {
 }
 
 func TestOccurrencesTrackSystemTasksWithDollarPrefix(t *testing.T) {
-	// svparse's lexer (unlike this package's old ad hoc tokenizer, which
-	// didn't accept '$' as an identifier-start char) tokenizes a system
-	// task/function as one KindSystemIdent token including the '$' --
-	// occurrence tracking should record it whole, not split it.
+	// svparse's lexer tokenizes a system task/function as one KindSystemIdent
+	// token including the '$' -- occurrence tracking should record it whole,
+	// not split it.
 	text := `module top; initial $display("hi"); endmodule`
 	occs := Scan("test.sv", text, nil, nil).Occurrences
 	for _, o := range occs {

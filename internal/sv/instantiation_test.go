@@ -232,9 +232,10 @@ func TestIncludePathInIgnoresACursorElsewhere(t *testing.T) {
 }
 
 func TestIncludePathInReportsAMacroArgumentAsUnanswerable(t *testing.T) {
-	// "`include `PATH_MACRO" -- svparse doesn't expand a macro-built include
-	// path, so there's no path to hand back, but the cursor IS on a directive
-	// and must not fall through to resolving "PATH_MACRO" as an identifier.
+	// "`include `PATH_MACRO" -- the path is only known after preprocessing and
+	// this lookup only lexes, so there is none to hand back, but the cursor IS
+	// on a directive and must not fall through to resolving "PATH_MACRO" as an
+	// identifier.
 	toks := Lex("`include `PATH_MACRO\n")
 	path, inDirective, ok := IncludePathIn(toks, 0, 3)
 	if !inDirective || ok || path != "" {

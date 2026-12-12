@@ -1,6 +1,6 @@
 # sigils
 
-A SystemVerilog language server, built on [`svparse` v2](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport). svparse v2 is pinned at a pre-release (see `go.mod`).
+A SystemVerilog language server, built on [`svparse`](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport).
 
 The name is a backronym (**S**till **I**ndexing, **G**ive **I**t **L**onger, **S**orry), or maybe it's that sigils are magical symbols, who knows?
 
@@ -54,6 +54,7 @@ Flags, for your editor's server command: `-log-file <path>` (log there instead o
 - Outline: modules, ports and declarations, plus `always`/`initial`/`final` processes (with their sensitivity) and generate constructs, with the declarations inside nested under them
 - Hover (the declaration, plus what the name or expression means: resolved type, width, and constant value, including the width an assignment evaluates it at)
 - Completion: symbol names, and named port/parameter-connection completion (`.name(`) at instantiation sites, snippet-aware
+- Signature help: the signature of the function or task being called, with the argument being typed highlighted
 - Folding ranges
 - Workspace symbol search
 - Find references / rename, correctly scoped workspace-wide, including named instantiation-connection sites, resolved from either the port's declaration or any of its connection sites
@@ -110,7 +111,7 @@ Each filelist entry may itself point at other filelists (nested, resolved recurs
 
 ## Limitations
 
-- svparse v2 is pre-release; its known limits apply: `defparam` paths with indices are not followed, and the undeclared-name check does not look into primitives (UDPs) or checkers
+- svparse's [known differences](https://github.com/jfetkotto/svparse#known-differences) apply: a few illegal constructs are not reported (an output port driving an enum variable, for one), `defparam` paths with indices are not followed, and the undeclared-name check does not look into primitives (UDPs) or checkers
 - Diagnostics are push-only (no LSP 3.17 pull)
 - POSIX paths only: `file://` URIs with a Windows drive letter aren't converted to native paths, so Windows isn't supported
 
