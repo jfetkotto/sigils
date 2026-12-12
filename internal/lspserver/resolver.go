@@ -115,11 +115,11 @@ func (c *includeCache) read(path string) (string, error) {
 // tracking every path it successfully resolved so the caller can record a
 // dependency-graph entry once the scan that used it finishes.
 //
-// A fresh instance is required per Scan call: resolved (and seen, its
+// A fresh instance is required per scan call: resolved (and seen, its
 // dedup set) accumulate across the instance's own lifetime, with no
 // synchronization, so sharing one instance across concurrent scans (the
 // parallel indexing worker pool runs many at once) would both race and
-// conflate unrelated files' dependency sets. newIncludeResolverFactory
+// conflate unrelated files' dependency sets. newBufferedIncludeResolverFactory
 // exists specifically so callers can't accidentally share one.
 type includeResolver struct {
 	incdirs  []string
@@ -168,16 +168,10 @@ func (r *includeResolver) read(path string) (string, error) {
 	return text, err
 }
 
-// newIncludeResolverFactory returns a sv.ResolverFactory that builds a
-// fresh includeResolver, configured with incdirs, on every call. Its
-// resolvers read headers from disk only.
-func newIncludeResolverFactory(incdirs []string, cache *includeCache) sv.ResolverFactory {
-	return newBufferedIncludeResolverFactory(incdirs, cache, nil)
-}
-
-// newBufferedIncludeResolverFactory is newIncludeResolverFactory whose
-// resolvers read a header from its open editor buffer when it has one (open
-// reports the buffer's text by path), as the server reads every other file:
+// newBufferedIncludeResolverFactory returns a sv.ResolverFactory that builds a
+// fresh includeResolver, configured with incdirs, on every call. Its resolvers
+// read a header from its open editor buffer when it has one (open reports the
+// buffer's text by path), as the server reads every other file:
 // the includer of a header being edited then sees the edit, which is how the
 // header's diagnostics stay live (see Server.rescanIncluder).
 func newBufferedIncludeResolverFactory(incdirs []string, cache *includeCache, open func(path string) (string, bool)) sv.ResolverFactory {
@@ -196,7 +190,7 @@ func newBufferedIncludeResolverFactory(incdirs []string, cache *includeCache, op
 // includedPath is the path as written in an include directive's source
 // text; fromFile is the URI of the file that referenced it -- the same URI form
 // used everywhere else in this package (see uriToPath/pathToURI), since
-// svparse tags every token's File with whatever path string the root Scan
+// svparse tags every token's File with whatever path string the root scan
 // call passed in, and that tag is what reaches fromFile here for a nested
 // include.
 func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolvedPath string, err error) {

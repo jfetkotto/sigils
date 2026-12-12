@@ -1237,11 +1237,8 @@ func TestScopedOccurrencesFileScopeFunctionStaysWorkspaceWide(t *testing.T) {
 
 func TestScopedOccurrencesUnresolvedFallsBackToUnrestricted(t *testing.T) {
 	ix := NewIndex()
-	// "clk" appears only inside an "initial" statement -- svparse's
-	// declaration-grade parser never parses statement/expression content
-	// (a function/task/initial body is recognized and skipped), so this
-	// never becomes a real Declaration anywhere, even though the raw
-	// lexer-based occurrence scan still records it as a token.
+	// "clk" is used and declared nowhere, so no Declaration scopes the query,
+	// though the lexer-based occurrence scan still records it.
 	ix.SetFile("file:///a.sv", "module top;\n  initial clk = 1;\nendmodule\n")
 	ix.SetFile("file:///b.sv", "module other;\n  initial clk = 1;\nendmodule\n")
 

@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jfetkotto/sigils/internal/sv"
 )
 
 // mkdirT creates dir (and any missing parents), since writeFileT --
@@ -276,4 +278,10 @@ func TestServerSharesOneIncludeCache(t *testing.T) {
 	if newTestServer().includes == nil {
 		t.Fatal("a new server has no include cache")
 	}
+}
+
+// newIncludeResolverFactory is a factory whose resolvers read headers from
+// disk only.
+func newIncludeResolverFactory(incdirs []string, cache *includeCache) sv.ResolverFactory {
+	return newBufferedIncludeResolverFactory(incdirs, cache, nil)
 }

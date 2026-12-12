@@ -468,10 +468,10 @@ const maxSymbolCompletions = 200
 // TextDocumentCompletion offers four kinds of completion:
 //  1. Named-port-connection completion when the cursor is inside a
 //     module/interface/program instantiation's port-list parens -- see
-//     sv.InstantiationContextAt.
+//     sv.InstantiationContextIn.
 //  2. Parameter-override completion when the cursor is inside an
 //     instantiation's "#( ... )" parameter list instead -- see
-//     sv.InstantiationParamContextAt. Reuses portCompletionItems with
+//     sv.InstantiationParamContextIn. Reuses portCompletionItems with
 //     wantCallSnippet=true (it's generic over the []sv.Port it's given);
 //     only "localparam" entries are excluded from the candidates
 //     (sv.Index.Params), since those can never legally appear on the

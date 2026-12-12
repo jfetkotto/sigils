@@ -80,10 +80,3 @@ func (s *Store) URIs() []URI {
 	}
 	return out
 }
-
-// Len reports how many documents are open.
-func (s *Store) Len() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.docs)
-}
