@@ -603,6 +603,17 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 		perName[o.Name] = append(perName[o.Name], o.stored())
 	}
 
+	// A declaration name becomes a byName key and an entry in the sorted
+	// name list, which outlive this version of the file while another file
+	// shares the name (and a map assignment replaces a string key with the
+	// one assigned). Text from svparse may be a slice of the whole source,
+	// so each name is copied, or one name would keep an old version alive.
+	for _, decls := range declsByURI {
+		for i := range decls {
+			decls[i].Name = strings.Clone(decls[i].Name)
+		}
+	}
+
 	var includes []string
 	if resolver != nil {
 		includes = resolver.Resolved()
@@ -993,7 +1004,9 @@ func (ix *Index) indexConnectionsLocked(uri string, conns []connectionSite) {
 		bucket := ix.connByName[name]
 		if bucket == nil {
 			bucket = make(map[string][]connectionSite)
-			ix.connByName[name] = bucket
+			// A copy, since the key outlives this version of uri while
+			// another file connects the same name (see SetFile).
+			ix.connByName[strings.Clone(name)] = bucket
 		}
 		bucket[uri] = sites
 	}
