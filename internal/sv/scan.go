@@ -973,7 +973,10 @@ func occurrencesFromSVParseTokens(toks []svtoken.Token) []Occurrence {
 	intern := func(text string) string {
 		s, ok := seen[text]
 		if !ok {
-			s = text
+			// A copy: a name stays an occByName key after this version of
+			// the file is replaced while another file uses it, and token
+			// text may be a slice of the whole source.
+			s = strings.Clone(text)
 			seen[s] = s
 		}
 		return s
