@@ -29,9 +29,17 @@ import (
 // flows through diagsByURI/touchedURIs like any other file. Logged
 // instead of silently dropped, so a broken +define+ isn't invisible.
 func (s *Server) publishDiagnostics(uris []string) {
-	// A reference file is not part of the design view: it has no semantic
-	// diagnostics, and its syntax errors are shown only while it is open.
-	var shown, design []string
+	shown, design := s.shownAndDesign(uris)
+	s.publish(shown)
+	s.markDirty(design)
+	s.scheduleSemantic()
+}
+
+// shownAndDesign splits uris into those whose diagnostics the client is shown
+// and those of the design. A reference file is not part of the design view:
+// it has no semantic diagnostics, and its syntax errors are shown only while
+// it is open.
+func (s *Server) shownAndDesign(uris []string) (shown, design []string) {
 	for _, uri := range uris {
 		if !s.index.IsReference(uri) {
 			design = append(design, uri)
@@ -40,9 +48,7 @@ func (s *Server) publishDiagnostics(uris []string) {
 			shown = append(shown, uri)
 		}
 	}
-	s.publish(shown)
-	s.markDirty(design)
-	s.scheduleSemantic()
+	return shown, design
 }
 
 // markDirty records the files that changed since the semantic pass last ran.

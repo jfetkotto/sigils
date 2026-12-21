@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -168,6 +169,26 @@ endmodule
 		s.beginIndexing()
 		s.publishDiagnostics(s.index.SetFile("file:///other.sv", fmt.Sprintf("module other; // %d\nendmodule\n", reads)))
 		s.endIndexing()
+	})
+	// A file on disk is closed and opened again, mostly as it was scanned
+	// (which leaves the index alone) and sometimes with other text.
+	reopenPath := filepath.Join(t.TempDir(), "reopen.sv")
+	const reopenText = "module reopen;\nendmodule\n"
+	writeFileT(t, reopenPath, reopenText)
+	reopenURI := pathToURI(reopenPath)
+	reopens := 0
+	run(func() {
+		reopens++
+		text := reopenText
+		if reopens%3 == 0 {
+			text = fmt.Sprintf("module reopen; // %d\nendmodule\n", reopens)
+		}
+		_ = s.TextDocumentDidOpen(nil, &protocol.DidOpenTextDocumentParams{
+			TextDocument: protocol.TextDocumentItem{URI: reopenURI, LanguageID: "systemverilog", Version: 1, Text: text},
+		})
+		_ = s.TextDocumentDidClose(nil, &protocol.DidCloseTextDocumentParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: reopenURI},
+		})
 	})
 	wg.Wait()
 }

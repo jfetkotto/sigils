@@ -100,8 +100,10 @@ func TestOpenDuringIndexingGetsNoProvisionalDiagnostics(t *testing.T) {
 		close(d.release)
 		h.wait(t) // the pass endIndexing schedules
 		if !early {
+			// The text is what the index read from disk, so opening it
+			// changes nothing and runs no pass: what the pass above
+			// published stands.
 			openText(t, h.s, uri, top)
-			h.wait(t)
 		}
 
 		mu.Lock()

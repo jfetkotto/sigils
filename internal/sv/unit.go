@@ -112,6 +112,7 @@ func (ix *Index) SetUnit(uris []string, read func(uri string) (string, bool)) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.unit = u
+	ix.settings++
 }
 
 type source struct {
