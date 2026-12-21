@@ -40,7 +40,7 @@ type Config struct {
 	// CheckAssignments adds type checks of continuous and procedural
 	// assignments to the semantic diagnostics, made for every instance of the
 	// design. Off unless true: on a large design it can add half again to
-	// the time of elaboration, which is capped (see elaborationBudget).
+	// the time of elaboration, and about a third to its memory.
 	CheckAssignments *bool `yaml:"checkAssignments,omitempty"`
 
 	// CarryMacros makes a `define in one file of Filelists hold in the files

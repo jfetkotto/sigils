@@ -83,6 +83,10 @@ type Server struct {
 	semFullTimer   *time.Timer
 	semFullDelay   time.Duration
 	semScopedAfter time.Duration
+	// indexing counts the readings of the workspace now running (see
+	// beginIndexing); guarded by mu. No semantic pass starts while it is not
+	// zero.
+	indexing int
 
 	// tokMu guards tokens, the lexed form of each open document -- see
 	// tokensFor.

@@ -46,8 +46,9 @@ const defaultSemanticFullDelay = 2 * time.Second
 
 // scheduleSemantic arranges for the semantic diagnostics to be recomputed
 // once the index has been quiet for semanticDebounce. It is a no-op before
-// Initialize (no client to publish to) and when the workspace turned semantic
-// diagnostics off in .sigils.yaml.
+// Initialize (no client to publish to), when the workspace turned semantic
+// diagnostics off in .sigils.yaml, and while the workspace is being read
+// (endIndexing schedules the pass then).
 func (s *Server) scheduleSemantic() {
 	s.sem.Edited()
 	if s.getNotify() == nil {
@@ -55,7 +56,7 @@ func (s *Server) scheduleSemantic() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.shutdownReceived || !s.cfg.SemanticDiagnosticsEnabled() {
+	if s.shutdownReceived || !s.cfg.SemanticDiagnosticsEnabled() || s.indexing > 0 {
 		return
 	}
 	if s.semFullPending && s.semFullTimer != nil {
@@ -97,6 +98,15 @@ func (s *Server) armFullPass() {
 // milliseconds each, plus elaboration, against seconds), and the full pass is
 // armed to follow once the edits stop. Otherwise it is the full pass.
 func (s *Server) refreshSemantic() {
+	s.mu.Lock()
+	if s.indexing > 0 {
+		// A timer armed before the workspace began to be read. What changed,
+		// and whether a full pass is wanted, are kept for the pass that
+		// endIndexing schedules.
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
 	if done := s.semanticDone; done != nil {
 		defer done()
 	}
@@ -192,6 +202,26 @@ func (s *Server) refreshScoped(dirty map[string]bool) {
 	s.mu.Unlock()
 	s.publish(changed)
 	s.armFullPass()
+}
+
+// beginIndexing holds the semantic pass back while the workspace is read. The
+// index then has some files and not others, so a pass over it would report
+// modules and names as missing that are only not read yet, and its time would
+// say nothing about the workspace (refreshSemantic chooses the kind of pass by
+// it). Each call is paired with endIndexing.
+func (s *Server) beginIndexing() {
+	s.mu.Lock()
+	s.indexing++
+	s.mu.Unlock()
+}
+
+// endIndexing lets the semantic pass run again, and schedules it for what
+// changed meanwhile.
+func (s *Server) endIndexing() {
+	s.mu.Lock()
+	s.indexing--
+	s.mu.Unlock()
+	s.scheduleSemantic()
 }
 
 func semanticDiagnostics(ds []diag.Diagnostic) []shownDiagnostic {

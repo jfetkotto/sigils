@@ -147,23 +147,33 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // set. Files a previous pass discovered but the latest one didn't (e.g. a
 // filelist edit removed them from the workspace view) are dropped from the
 // index, so their symbols stop resolving and rename can't emit edits for
-// files no longer in the project. It returns once ctx is cancelled (see
-// Server.Shutdown) or file watching can't start at all.
+// files no longer in the project. It runs in the background until ctx is
+// cancelled (see Server.Shutdown) or file watching can't start at all.
+//
+// Each reading is bracketed by beginIndexing and endIndexing, here and nowhere
+// else, so the semantic pass waits for it and the count stays balanced. The
+// first is begun before indexAndWatch returns, so the caller has closed the
+// gate before it handles another message.
 func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
-	var prev map[string]bool
-	for {
-		var files []workspace.SourceFile
-		files, prev = s.rebuildIndex(ctx, discoverer, prev)
+	s.beginIndexing()
+	go func() {
+		var prev map[string]bool
+		for {
+			var files []workspace.SourceFile
+			files, prev = s.rebuildIndex(ctx, discoverer, prev)
+			s.endIndexing()
 
-		var filelists []string
-		if fp, ok := discoverer.(workspace.FilelistProvider); ok {
-			filelists = fp.VisitedFilelists()
-		}
+			var filelists []string
+			if fp, ok := discoverer.(workspace.FilelistProvider); ok {
+				filelists = fp.VisitedFilelists()
+			}
 
-		if !s.watchFiles(ctx, files, filelists) {
-			return
+			if !s.watchFiles(ctx, files, filelists) {
+				return
+			}
+			s.beginIndexing()
 		}
-	}
+	}()
 }
 
 // rebuildIndex runs one full discovery+scan pass and reconciles the index
