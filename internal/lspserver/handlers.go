@@ -79,11 +79,10 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 	// Indexing can mean scanning a large chip workspace's worth of files,
 	// so it runs in the background rather than blocking the handshake.
 	// indexAndWatch keeps running afterwards, watching for on-disk changes,
-	// until Shutdown cancels ctx. The first reading is counted here, before
-	// any document can be opened, so no semantic pass runs over a workspace
-	// that is only partly read.
-	s.beginIndexing()
-	go s.indexAndWatch(ctx, discoverer)
+	// until Shutdown cancels ctx. It returns once the first reading is
+	// counted, before any document can be opened, so no semantic pass runs
+	// over a workspace that is only partly read.
+	s.indexAndWatch(ctx, discoverer)
 
 	openClose := true
 	change := protocol.TextDocumentSyncKindFull

@@ -22,10 +22,22 @@ type heldDiscoverer struct {
 	once             sync.Once
 }
 
+func newHeldDiscoverer(files ...workspace.SourceFile) *heldDiscoverer {
+	d := &heldDiscoverer{entered: make(chan struct{}), release: make(chan struct{})}
+	d.files = files
+	return d
+}
+
 func (d *heldDiscoverer) Roots(ctx context.Context) ([]workspace.Root, error) {
 	d.once.Do(func() { close(d.entered) })
 	<-d.release
 	return d.fakeDiscoverer.Roots(ctx)
+}
+
+func (s *Server) indexingCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.indexing
 }
 
 // A document opened while the workspace is still being read is not checked
@@ -45,7 +57,7 @@ func TestOpenDuringIndexingGetsNoProvisionalDiagnostics(t *testing.T) {
 	final := map[bool][]string{}
 	for _, early := range []bool{true, false} {
 		h := newSemanticHarness(t)
-		h.s.semFullDelay = 20 * time.Millisecond
+		h.s.semScopedAfter = time.Hour // every pass is the full one, so one pass answers each wait
 		var mu sync.Mutex
 		var seen [][]string // every list published for top.sv, as codes
 		h.s.setNotify(func(method string, params any) {
@@ -64,34 +76,32 @@ func TestOpenDuringIndexingGetsNoProvisionalDiagnostics(t *testing.T) {
 			mu.Unlock()
 		})
 
-		d := &heldDiscoverer{entered: make(chan struct{}), release: make(chan struct{})}
-		d.files = []workspace.SourceFile{src(topPath), src(leafPath)}
+		d := newHeldDiscoverer(src(topPath), src(leafPath))
 		ctx, cancel := context.WithCancel(context.Background())
 		t.Cleanup(cancel)
-		h.s.beginIndexing() // as Initialize does
-		go h.s.indexAndWatch(ctx, d)
+		h.s.indexAndWatch(ctx, d)
 		<-d.entered
 		if early {
 			openText(t, h.s, uri, top)
+			h.s.mu.Lock()
+			armed := h.s.semTimer != nil
+			h.s.mu.Unlock()
+			if armed {
+				t.Error("a semantic pass was scheduled while the workspace was still being read")
+			}
+			// As a timer armed before the reading began would.
+			h.s.refreshSemantic()
 			select {
 			case <-h.done:
 				t.Error("a semantic pass ran over a workspace that was still being read")
-			case <-time.After(20 * h.s.semanticDebounce):
+			default:
 			}
 		}
 		close(d.release)
-		h.wait(t)
+		h.wait(t) // the pass endIndexing schedules
 		if !early {
 			openText(t, h.s, uri, top)
 			h.wait(t)
-		}
-		// Let any pass still to come finish.
-		for quiet := false; !quiet; {
-			select {
-			case <-h.done:
-			case <-time.After(40 * h.s.semanticDebounce):
-				quiet = true
-			}
 		}
 
 		mu.Lock()
@@ -107,5 +117,41 @@ func TestOpenDuringIndexingGetsNoProvisionalDiagnostics(t *testing.T) {
 	}
 	if len(final[true]) == 0 || !slices.Equal(final[true], final[false]) {
 		t.Fatalf("opened early, top.sv ends with %v; opened late, with %v", final[true], final[false])
+	}
+}
+
+// indexAndWatch closes the gate before it returns and opens it again once
+// every reading has ended, also when a second Initialize starts another and
+// cancels the first.
+func TestIndexingGateIsBalanced(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "m.sv")
+	writeFileT(t, path, "module m;\nendmodule\n")
+	file := workspace.SourceFile{LogicalPath: path, ResolvedPath: evalSymT(t, path)}
+
+	h := newSemanticHarness(t)
+	first, second := newHeldDiscoverer(file), newHeldDiscoverer(file)
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	t.Cleanup(cancel1)
+	t.Cleanup(cancel2)
+
+	h.s.indexAndWatch(ctx1, first)
+	if n := h.s.indexingCount(); n != 1 {
+		t.Fatalf("after indexAndWatch returned, %d readings were counted, want 1", n)
+	}
+	h.s.indexAndWatch(ctx2, second)
+	if n := h.s.indexingCount(); n != 2 {
+		t.Fatalf("after a second indexAndWatch, %d readings were counted, want 2", n)
+	}
+	<-first.entered
+	<-second.entered
+	cancel1()
+	close(first.release)
+	close(second.release)
+	// Only the end that brings the count to zero schedules a pass.
+	h.wait(t)
+	if n := h.s.indexingCount(); n != 0 {
+		t.Fatalf("once both readings ended, %d were counted, want 0", n)
 	}
 }
