@@ -99,6 +99,13 @@ Diagnostics:
 - Whatever changes the index must reach `scheduleSemantic`, which calls
   `Edited`.
 - Settings have their own lock (`cfgMu`) so changing them never waits.
+- No pass runs while the workspace is being read (`beginIndexing` to
+  `endIndexing`): over a partly read index it reports modules and names as
+  missing that are only not read yet. What changed meanwhile is kept, and
+  `endIndexing` schedules the pass.
+- A pass has no wall-clock limit, since one would make what a file shows
+  depend on how fast it ran. Only an edit ends it early; svparse's own limits
+  (instances, depth, generate iterations) bound a runaway design.
 
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see

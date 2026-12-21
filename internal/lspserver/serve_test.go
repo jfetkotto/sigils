@@ -160,5 +160,14 @@ endmodule
 			ContentChanges: []any{protocol.TextDocumentContentChangeEventWhole{Text: text + fmt.Sprintf("// %d\n", n)}},
 		})
 	})
+	// The workspace is reread meanwhile, as after a filelist edit: the
+	// diagnostics pass is held back and let go again.
+	reads := 0
+	run(func() {
+		reads++
+		s.beginIndexing()
+		s.publishDiagnostics(s.index.SetFile("file:///other.sv", fmt.Sprintf("module other; // %d\nendmodule\n", reads)))
+		s.endIndexing()
+	})
 	wg.Wait()
 }

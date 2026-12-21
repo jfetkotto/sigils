@@ -149,11 +149,18 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // index, so their symbols stop resolving and rename can't emit edits for
 // files no longer in the project. It returns once ctx is cancelled (see
 // Server.Shutdown) or file watching can't start at all.
+//
+// Each reading is bracketed by beginIndexing and endIndexing, so the semantic
+// pass waits for it. The caller has already begun the first one.
 func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
 	var prev map[string]bool
-	for {
+	for first := true; ; first = false {
+		if !first {
+			s.beginIndexing()
+		}
 		var files []workspace.SourceFile
 		files, prev = s.rebuildIndex(ctx, discoverer, prev)
+		s.endIndexing()
 
 		var filelists []string
 		if fp, ok := discoverer.(workspace.FilelistProvider); ok {

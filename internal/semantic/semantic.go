@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/jfetkotto/svparse/v2/ast"
 	"github.com/jfetkotto/svparse/v2/diag"
@@ -23,9 +22,6 @@ import (
 	"github.com/jfetkotto/svparse/v2/preprocessor"
 	"github.com/jfetkotto/svparse/v2/sema"
 )
-
-// elaborationBudget caps the time elaboration may take in one diagnostics pass.
-const elaborationBudget = 5 * time.Second
 
 // Snapshot is the workspace as the semantic model sees it: every file's parse
 // tree, the comments that carry lint directives, and a generation number that
@@ -96,11 +92,15 @@ type Service struct {
 	design      *elab.Design
 	designDiags []diag.Diagnostic
 	designGen   uint64
+
+	// elaborate is elab.Elaborate, held in a field so that a test can make
+	// elaboration slow.
+	elaborate func(context.Context, *sema.Compilation, elab.Options) (*elab.Design, []diag.Diagnostic)
 }
 
 // New returns a Service reading its trees from source.
 func New(source Source) *Service {
-	s := &Service{source: source, checker: &Service{}}
+	s := &Service{source: source, checker: &Service{elaborate: elab.Elaborate}}
 	s.checker.front = s
 	return s
 }
@@ -584,15 +584,17 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	}
 	set.AddAll(s.model.CheckNamesIn(files))
 	// Elaboration finds what only the instance tree shows: modules that are not
-	// defined, port and parameter mismatches. It is bounded so a pathological
-	// design cannot stall the pass.
-	ctx, cancel := context.WithTimeout(run, elaborationBudget)
-	defer cancel()
+	// defined, port and parameter mismatches. It has no time limit: a limit
+	// would make what a file shows depend on how fast the pass happened to
+	// run, and a stopped elaboration leaves no design to lint or to continue
+	// from. Only an edit ends it early, and then the pass keeps nothing.
+	// svparse's own limits (instances, depth, generate iterations) bound a
+	// runaway design, and say so in a diagnostic.
 	if run.Err() != nil {
 		return nil, false
 	}
 	if s.design == nil || s.designGen != s.gen {
-		design, ds := elab.Elaborate(ctx, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments, Previous: s.design})
+		design, ds := s.elaborate(run, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments, Previous: s.design})
 		if run.Err() != nil {
 			return nil, false // part of a design must not be kept
 		}
@@ -600,7 +602,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	}
 	want(s.designDiags)
 	if cfg.lint != nil {
-		set.AddAll(lint.Run(ctx, lint.Input{Comp: s.comp, Design: s.design, Comments: s.directives, Files: files}, *cfg.lint))
+		set.AddAll(lint.Run(run, lint.Input{Comp: s.comp, Design: s.design, Comments: s.directives, Files: files}, *cfg.lint))
 	}
 	if run.Err() != nil {
 		return nil, false
