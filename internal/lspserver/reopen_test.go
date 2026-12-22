@@ -1,10 +1,14 @@
 package lspserver
 
 import (
+	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // reopenServer is a server holding path, written to disk with text, open in
@@ -153,5 +157,90 @@ func TestReopenAfterIncludedHeaderChangesRescans(t *testing.T) {
 	openText(t, s, uri, full)
 	if _, ok := s.index.Lookup("second_seen"); !ok {
 		t.Error("the reopened file was not scanned with the changed header")
+	}
+}
+
+// filelistServer indexes the files of a filelist workspace written to root,
+// whose filelist is top.f. Rebuilding with the discoverer it returns reads
+// top.f again, as the watcher does after an edit.
+func filelistServer(t *testing.T, cfg workspace.Config, files map[string]string) (s *Server, d workspace.Discoverer, prev map[string]bool, uri func(string) string) {
+	t.Helper()
+	root := t.TempDir()
+	for name, text := range files {
+		writeFileT(t, filepath.Join(root, name), text)
+	}
+	cfg.Filelists = []string{"top.f"}
+	s = newTestServer()
+	s.cfg = cfg
+	d = workspace.NewFilelistDiscoverer(workspace.Root{Path: root}, cfg, func(string) {})
+	_, prev = s.rebuildIndex(context.Background(), d, nil)
+	return s, d, prev, func(name string) string { return pathToURI(filepath.Join(root, name)) }
+}
+
+// A header that two files of the unit include holds what the later scan of
+// either wrote. Once the second includer has written it, the header's own
+// last scan no longer stands for its entries, so opening it scans it again
+// in place in its first includer, as it did before the shortcut.
+func TestReopenHeaderWrittenByAnotherIncluderRescans(t *testing.T) {
+	const header = "`ifdef B_SIDE\npackage from_b; endpackage\n`else\npackage from_a; endpackage\n`endif\n"
+	const b = "`define B_SIDE\n`include \"h.svh\"\n`undef B_SIDE\nmodule b; endmodule\n"
+	s, _, _, uri := filelistServer(t, workspace.Config{}, map[string]string{
+		"top.f": "+incdir+.\na.sv\nb.sv\n",
+		"a.sv":  "`include \"h.svh\"\nmodule a; endmodule\n",
+		"b.sv":  b,
+		"h.svh": header,
+	})
+	if got := declared(s, uri("h.svh")); !slices.Equal(got, []string{"from_a"}) {
+		t.Fatalf("after indexing, h.svh declares %v", got)
+	}
+	openText(t, s, uri("b.sv"), b+"// edited\n")
+	if got := declared(s, uri("h.svh")); !slices.Equal(got, []string{"from_b"}) {
+		t.Fatalf("after b.sv was scanned again, h.svh declares %v", got)
+	}
+
+	gen := s.index.ASTGeneration()
+	openText(t, s, uri("h.svh"), header)
+	if got := s.index.ASTGeneration(); got == gen {
+		t.Error("opening the header left the generation as it was")
+	}
+	if got := declared(s, uri("h.svh")); !slices.Equal(got, []string{"from_a"}) {
+		t.Errorf("after it was opened, h.svh declares %v, want what its first includer reads", got)
+	}
+}
+
+// A file the filelist no longer names stays in the index while it is open,
+// scanned under the old filelist's settings. Closing it scans it again under
+// the new ones, although its text did not change. Macros are not carried, so
+// only the filelist's settings tell the old scan from a new one.
+func TestCloseAfterFilelistChangeRescans(t *testing.T) {
+	const other = "`ifdef FAST\nmodule fast_other; endmodule\n`else\nmodule slow_other; endmodule\n`endif\n"
+	off := false
+	s, d, prev, uri := filelistServer(t, workspace.Config{CarryMacros: &off}, map[string]string{
+		"top.f":    "a.sv\nother.sv\n",
+		"a.sv":     "module a; endmodule\n",
+		"other.sv": other,
+	})
+	openText(t, s, uri("other.sv"), other)
+	if _, ok := s.index.Lookup("slow_other"); !ok {
+		t.Fatal("expected slow_other without FAST defined")
+	}
+
+	top, err := uriToPath(uri("top.f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, top, "+define+FAST\na.sv\n")
+	s.rebuildIndex(context.Background(), d, prev)
+	if _, ok := s.index.Lookup("slow_other"); !ok {
+		t.Fatal("the open file was dropped or scanned again by the rebuild")
+	}
+
+	clearDirty(s)
+	closeDoc(t, s, uri("other.sv"))
+	if _, ok := s.index.Lookup("fast_other"); !ok {
+		t.Error("the closed file was not scanned under the new filelist")
+	}
+	if !dirty(s, uri("other.sv")) {
+		t.Error("a rescan under the new filelist asked for no semantic pass")
 	}
 }

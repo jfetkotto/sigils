@@ -260,9 +260,11 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 // lacks them: a reference file's are shown only while it is open.
 //
 // The includer is left alone too: it read uri's text from the buffer or the
-// disk, which agree with uri's last scan when that is current (a header that
-// a file of the unit includes never is, since that file's scan writes its
-// entries), and a rescan scheduleIncluder has waiting still runs.
+// disk, which agree with uri's last scan when that is current, and a rescan
+// scheduleIncluder has waiting still runs. A file whose entries another
+// file's scan has written since its own is never current, which is the usual
+// case for a header that a file of the unit includes; a header holding only
+// macros, for which that scan may write nothing, can be.
 func (s *Server) rescanUnlessCurrent(uri, text string) {
 	if s.index.ScanIsCurrent(uri, text) {
 		shown, _ := s.shownAndDesign([]string{uri})
