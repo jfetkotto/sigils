@@ -181,3 +181,94 @@ func TestInterfacePortTypedef(t *testing.T) {
 		t.Fatalf("port definition: %+v", def)
 	}
 }
+
+// definitionAt is the one declaration Definition finds at line and the UTF-16
+// column character of text's file u.
+func definitionAt(t *testing.T, s *Service, line, character int) Location {
+	t.Helper()
+	def, ok := s.Definition("u", line, character)
+	if !ok || len(def) != 1 {
+		t.Fatalf("definition at %d:%d: %+v", line, character, def)
+	}
+	return def[0]
+}
+
+// TestTypeNameAboveInnerTypedefFindsTheOuter: a typedef is not visible above
+// its declaration (LRM 6.18, 26.3), so a type name written above a typedef of
+// the same name in its scope names the one further out, and a name below it
+// the inner one. The comment before the first use holds characters outside
+// the BMP, so its column is counted in UTF-16 units.
+func TestTypeNameAboveInnerTypedefFindsTheOuter(t *testing.T) {
+	text := "typedef int a_t;\n" +
+		"class C;\n" +
+		"  /*\U0001D11E\u00e9*/ a_t x;\n" + // a_t at UTF-16 column 10, byte 13
+		"  typedef logic [3:0] a_t;\n" +
+		"  a_t y;\n" +
+		"endclass\n"
+	s := serviceForFiles(t, map[string]string{"u": text})
+	if d := definitionAt(t, s, 2, 11); d.Line != 0 || d.Character != 12 {
+		t.Fatalf("a_t above the inner typedef: %+v, want the outer one at 0:12", d)
+	}
+	if d := definitionAt(t, s, 4, 3); d.Line != 3 || d.Character != 22 {
+		t.Fatalf("a_t below the inner typedef: %+v, want the inner one at 3:22", d)
+	}
+	refs, ok := s.References("u", 0, 13, false)
+	if !ok || len(refs) != 1 || refs[0].Line != 2 || refs[0].Character != 10 || refs[0].EndCharacter != 13 {
+		t.Fatalf("uses of the outer a_t: %+v, want only 2:10-13", refs)
+	}
+	refs, ok = s.References("u", 3, 23, false)
+	if !ok || len(refs) != 1 || refs[0].Line != 4 {
+		t.Fatalf("uses of the inner a_t: %+v, want only line 4", refs)
+	}
+}
+
+// TestTypeNameInExpressionAboveInnerTypedef: a type named in an expression,
+// as "$bits(a_t)" does, is ordered against the typedefs of its scope too.
+func TestTypeNameInExpressionAboveInnerTypedef(t *testing.T) {
+	text := "typedef int a_t;\n" +
+		"module m;\n" +
+		"  localparam int N = $bits(a_t);\n" +
+		"  typedef logic [3:0] a_t;\n" +
+		"  localparam int M = $bits(a_t);\n" +
+		"endmodule\n"
+	s := serviceForFiles(t, map[string]string{"u": text})
+	l, c := posAt(t, text, "$bits(a_t)", len("$bits(")+1)
+	if d := definitionAt(t, s, l, c); d.Line != 0 || d.Character != 12 {
+		t.Fatalf("$bits(a_t) above the inner typedef: %+v, want 0:12", d)
+	}
+	if d := definitionAt(t, s, 4, 28); d.Line != 3 || d.Character != 22 {
+		t.Fatalf("$bits(a_t) below the inner typedef: %+v, want 3:22", d)
+	}
+}
+
+// TestClassScopePrefixAboveInnerClass: the class of "C::t" is looked up as a
+// type name is, so above a class of the same name declared in the module it is
+// the one in $unit, and the member is that class's.
+func TestClassScopePrefixAboveInnerClass(t *testing.T) {
+	text := "class C; typedef int t; endclass\n" +
+		"module m;\n" +
+		"  C::t v;\n" +
+		"  localparam int N = $bits(C::t);\n" +
+		"  class C; typedef bit t; endclass\n" +
+		"  C::t w;\n" +
+		"  localparam int M = $bits(C::t);\n" +
+		"endmodule\n"
+	s := serviceForFiles(t, map[string]string{"u": text})
+	for _, tc := range []struct {
+		line, char         int
+		wantLine, wantChar int
+	}{
+		{2, 2, 0, 6},   // C above the inner class: the outer one
+		{2, 5, 0, 21},  // and its t
+		{3, 28, 0, 6},  // the same in an expression
+		{3, 31, 0, 21}, //
+		{5, 2, 4, 8},   // C below it: the inner one
+		{5, 5, 4, 23},  // and its t
+		{6, 28, 4, 8},  // the same in an expression
+		{6, 31, 4, 23}, //
+	} {
+		if d := definitionAt(t, s, tc.line, tc.char); d.Line != tc.wantLine || d.Character != tc.wantChar {
+			t.Errorf("%d:%d: %+v, want %d:%d", tc.line, tc.char, d, tc.wantLine, tc.wantChar)
+		}
+	}
+}
