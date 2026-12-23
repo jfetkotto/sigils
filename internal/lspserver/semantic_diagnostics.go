@@ -24,8 +24,8 @@ const defaultSemanticDebounce = 200 * time.Millisecond
 const defaultScopedAfter = 300 * time.Millisecond
 
 // bootstrapFiles is how many files must have changed at once, as they do while
-// a workspace is first indexed, for the first semantic pass to answer for the
-// open documents before it does the whole workspace.
+// a workspace is read, for the semantic pass to answer for the open documents
+// before it does the whole workspace.
 const bootstrapFiles = 200
 
 // openDocuments returns the open documents that are indexed files.
@@ -114,10 +114,13 @@ func (s *Server) refreshSemantic() {
 	dirty := s.semDirty
 	s.semDirty = make(map[string]bool)
 	scoped := !s.semForceFull && s.semHaveFull && len(dirty) > 0 && s.semLastFull > s.semScopedAfter
-	// The first pass of a big workspace, when indexing has just finished and
-	// every file counts as changed, answers for the open documents first: the
-	// full pass then follows. Without an open document there is no one waiting.
-	if !scoped && !s.semHaveFull && !s.semForceFull && len(dirty) > bootstrapFiles {
+	// When many files changed at once, as when a big workspace has just been
+	// read (first or again), the pass answers for the open documents first: the
+	// full pass then follows, reusing the design that pass elaborated. That is
+	// the first pass, and any pass that would be scoped anyway: scoped to every
+	// changed file it would check most of the workspace, and the full pass
+	// would check it again. Without an open document there is no one waiting.
+	if (scoped || (!s.semHaveFull && !s.semForceFull)) && len(dirty) > bootstrapFiles {
 		if open := s.openDocuments(); len(open) > 0 {
 			dirty, scoped = open, true
 			s.semHaveFull, s.semLastFull = true, max(s.semLastFull, s.semScopedAfter+1)

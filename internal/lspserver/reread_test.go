@@ -2,6 +2,7 @@ package lspserver
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -192,6 +193,84 @@ func TestRereadScanHoldsPasses(t *testing.T) {
 	defer mu.Unlock()
 	if slices.Contains(seen, "duplicate-definition") {
 		t.Errorf("swapping the modules of two files published %v", seen)
+	}
+}
+
+// After a reading again that changes most of a big workspace, as on the first
+// reading, the first pass answers for the open documents and the full pass
+// then answers for the rest.
+func TestRereadAnswersOpenDocumentsFirst(t *testing.T) {
+	dir := t.TempDir()
+	source := func(name, text string) workspace.SourceFile {
+		path := filepath.Join(dir, name)
+		writeFileT(t, path, text)
+		return workspace.SourceFile{LogicalPath: path, ResolvedPath: evalSymT(t, path)}
+	}
+	const top = "module top;\n  leaf u();\nendmodule\n"
+	topFile := source("top.sv", top)
+	files := []workspace.SourceFile{topFile}
+	for i := 0; i < bootstrapFiles+10; i++ {
+		files = append(files, source(fmt.Sprintf("f%03d.sv", i), fmt.Sprintf("module m%03d(input a, output b);\n  assign b = a;\nendmodule\n", i)))
+	}
+	// The second reading adds the module top.sv instantiates, and a file with
+	// an error that no open document shows.
+	other := source("other.sv", "module other(input x);\n  assign x = 1'b0;\nendmodule\n")
+	second := append(slices.Clone(files), source("leaf.sv", "module leaf;\nendmodule\n"), other)
+	topURI, otherURI := pathToURI(topFile.LogicalPath), pathToURI(other.LogicalPath)
+
+	h := newSemanticHarness(t)
+	h.s.semScopedAfter = time.Hour // until the reading again, every pass is the full one
+	var mu sync.Mutex
+	var events []string // "top:<codes>" and "other:<codes>" as published, "|" at the end of each pass
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	h.s.semanticDone = func() {
+		record("|")
+		h.done <- struct{}{}
+	}
+	h.s.setNotify(func(method string, params any) {
+		p, ok := params.(protocol.PublishDiagnosticsParams)
+		if !ok {
+			return
+		}
+		h.mu.Lock()
+		h.last[p.URI] = p.Diagnostics
+		h.mu.Unlock()
+		switch p.URI {
+		case topURI:
+			record(fmt.Sprintf("top:%v", diagnosticCodes(p.Diagnostics)))
+		case otherURI:
+			record(fmt.Sprintf("other:%v", diagnosticCodes(p.Diagnostics)))
+		}
+	})
+	d := &rereadDiscoverer{second: second}
+	d.files = files
+	changeFilelist := startRereadable(t, h, d)
+	openText(t, h.s, topURI, top) // as read, so it is not scanned again and no pass follows
+	if codes := diagnosticCodes(h.diagnostics(topURI)); !slices.Contains(codes, "unknown-module") {
+		t.Fatalf("before the reading again, top.sv was shown %v", codes)
+	}
+
+	// From here the workspace counts as slow, so later passes are scoped.
+	h.s.mu.Lock()
+	h.s.semScopedAfter, h.s.semFullDelay = 0, 10*time.Millisecond
+	h.s.mu.Unlock()
+	mu.Lock()
+	from := len(events)
+	mu.Unlock()
+	changeFilelist()
+	h.wait(t) // the pass endIndexing schedules
+	h.wait(t) // the full pass that follows it
+
+	mu.Lock()
+	got := slices.Clone(events[from:])
+	mu.Unlock()
+	want := []string{"top:[]", "|", "other:[assign-to-input]", "|"}
+	if !slices.Equal(got, want) {
+		t.Errorf("after the reading again, published %q, want %q", got, want)
 	}
 }
 
