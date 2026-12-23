@@ -69,7 +69,7 @@ func (s *Server) setPassLimit(cfg workspace.Config) {
 		source = fmt.Sprintf("semanticTimeLimit in %s", workspace.ConfigFileName)
 	}
 	s.mu.Lock()
-	s.semGaveUpShown = false
+	s.semGaveUpShown, s.semGaveUpLogged = false, false // a new session shows it again
 	s.semLimit, s.semLimitSource = limit, source
 	s.mu.Unlock()
 	s.sem.SetPassLimits(semantic.PassLimits{Notice: semanticNotice, Slow: s.slowPass, Abandon: limit})
@@ -92,31 +92,37 @@ func (s *Server) slowPass(elapsed time.Duration) {
 // gaveUp reports whether the semantic pass over the index as it is now was
 // given up for running past the time limit; if so it must not be scheduled
 // again, as it would only run as long again. The first time for a
-// generation it tells the user, with window/showMessage, which limit applied
-// and where it came from, and how to change it. A new generation of the index
-// (an edit, a change on disk to a file that is not open, a reading again of
-// the workspace) is checked again; saving an open file changes nothing in the
-// index, so it does not.
+// generation it tells the user which limit applied and where it came from,
+// and how to change it, with window/logMessage, and the first time in a
+// session also with window/showMessage: a design that always runs past the
+// limit would otherwise pop up a message after every edit. A new generation
+// of the index (an edit, a change on disk to a file that is not open, a
+// reading again of the workspace) is checked again; saving an open file
+// changes nothing in the index, so it does not.
 func (s *Server) gaveUp() bool {
 	gen := s.index.ASTGeneration()
 	if !s.sem.Abandoned(gen) {
 		return false
 	}
 	s.mu.Lock()
-	shown := s.semGaveUpShown && s.semGaveUpGen == gen
-	s.semGaveUpGen, s.semGaveUpShown = gen, true
+	said := s.semGaveUpLogged && s.semGaveUpGen == gen
+	show := !s.semGaveUpShown
+	s.semGaveUpGen, s.semGaveUpLogged, s.semGaveUpShown = gen, true, true
 	limit, source := s.semLimit, s.semLimitSource
 	s.mu.Unlock()
-	if shown {
+	if said {
 		return true
 	}
 	msg := fmt.Sprintf("the semantic diagnostics were given up after running for longer than %s (%s). "+
 		"The diagnostics already shown are kept, and the checks run again after the next edit, change on disk to a file that is not open, or reading of the workspace. "+
-		"To allow longer, set semanticTimeLimit in %s (for example \"semanticTimeLimit: 2m\"), or 0 for no limit",
+		"To allow longer, set semanticTimeLimit in %s (for example \"semanticTimeLimit: 2m\"), or 0 for no limit, and restart the language server, which reads the setting when it starts",
 		limit, source, workspace.ConfigFileName)
 	s.log.Warning(msg)
 	if notify := s.getNotify(); notify != nil {
-		notify(protocol.ServerWindowShowMessage, &protocol.ShowMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
+		notify(protocol.ServerWindowLogMessage, &protocol.LogMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
+		if show {
+			notify(protocol.ServerWindowShowMessage, &protocol.ShowMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
+		}
 	}
 	return true
 }

@@ -60,16 +60,53 @@ func newLimitHarness(t *testing.T) *limitHarness {
 	return h
 }
 
-// since returns the messages sent from index from on, by kind ("log", "show",
-// "pub").
+// since returns the messages sent from index from on, by kind: "show",
+// "giveUpLog" (a log message that a pass was given up), "log" (any other log
+// message), "pub".
 func (h *limitHarness) since(from int) map[string]int {
 	h.msgMu.Lock()
 	defer h.msgMu.Unlock()
 	out := map[string]int{}
 	for _, m := range h.msgs[from:] {
-		out[m[:strings.Index(m, ":")]]++
+		kind := m[:strings.Index(m, ":")]
+		if kind == "log" && strings.Contains(m, "given up") {
+			kind = "giveUpLog"
+		}
+		out[kind]++
 	}
 	return out
+}
+
+// messages returns the text of the messages of kind ("show" or "log") sent.
+func (h *limitHarness) messages(kind string) []string {
+	h.msgMu.Lock()
+	defer h.msgMu.Unlock()
+	var out []string
+	for _, m := range h.msgs {
+		if strings.HasPrefix(m, kind+":") {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// settle lets fake time run on for long enough for any retry, timer or loop,
+// and returns how many passes ended meanwhile.
+func (h *limitHarness) settle() int {
+	n := 0
+	for range 5 {
+		time.Sleep(time.Hour)
+		synctest.Wait()
+		for drained := false; !drained; {
+			select {
+			case <-h.done:
+				n++
+			default:
+				drained = true
+			}
+		}
+	}
+	return n
 }
 
 func (h *limitHarness) mark() int {
@@ -80,8 +117,10 @@ func (h *limitHarness) mark() int {
 
 // A pass that runs past the time limit is given up as an edit would end it:
 // nothing is published, the diagnostics already shown stay, the user is told
-// once that it is slow and once that it was given up, and no pass runs again
-// until the workspace changes, after which it is checked again. Each kind of
+// once that it is slow and once that it was given up (shown, and logged), and
+// no pass runs again until the workspace changes, after which it is checked
+// again. A later pass given up is only logged, so a design that always runs
+// past the limit does not pop up a message after every edit. Each kind of
 // pass is given up in turn: the full pass, one scoped to the edited file, and
 // the full pass that follows the open documents' pass after many files
 // changed at once (which must not arm the full pass either). The clock is
@@ -150,17 +189,31 @@ func TestPassPastTheTimeLimit(t *testing.T) {
 				if n := h.passes.Load() - passes; n != want {
 					t.Errorf("%d passes ran, want %d", n, want)
 				}
-				if got := h.since(from); got["log"] != 1 || got["show"] != 1 || (kind != "followUp" && got["pub"] != 0) {
-					t.Errorf("sent %v, want one log, one show, and no diagnostics", got)
+				if got := h.since(from); got["log"] != 1 || got["show"] != 1 || got["giveUpLog"] != 1 || (kind != "followUp" && got["pub"] != 0) {
+					t.Errorf("sent %v, want one notice, one give-up shown and logged, and no diagnostics", got)
 				}
 				if got := diagnosticCodes(h.diagnostics(uri)); !slices.Equal(got, []string{"assign-to-input"}) {
 					t.Errorf("the diagnostics already shown were not kept: %v", got)
 				}
 
+				// Given up again after an edit: logged, not shown.
+				from = h.mark()
+				changeWhole(t, h.s, uri, 3, inputDriven+"// edited again\n")
+				if h.settle() == 0 {
+					t.Fatal("the edit ran no pass")
+				}
+				passes = h.passes.Load()
+				if h.settle() != 0 || h.passes.Load() != passes {
+					t.Error("a pass ran again after the second pass was given up, with no change")
+				}
+				if got := h.since(from); got["show"] != 0 || got["giveUpLog"] != 1 {
+					t.Errorf("the second time sent %v, want the give-up logged once and not shown", got)
+				}
+
 				// A change to the workspace checks it again.
 				semantic.PassHook.Store(nil)
 				h.slow.Store(0)
-				changeWhole(t, h.s, uri, 3, "module m(input logic a);\nendmodule\n")
+				changeWhole(t, h.s, uri, 4, "module m(input logic a);\nendmodule\n")
 				<-h.done
 				if got := diagnosticCodes(h.diagnostics(uri)); len(got) != 0 {
 					t.Errorf("after the change: %v", got)
@@ -170,8 +223,9 @@ func TestPassPastTheTimeLimit(t *testing.T) {
 	}
 }
 
-// The message that a pass was given up names the limit that applied and
-// where it came from, and how to raise it or turn it off.
+// The message that a pass was given up, shown and logged, names the limit that
+// applied and where it came from, how to raise it or turn it off, and that
+// the setting is read when the language server starts.
 func TestGiveUpMessageNamesTheLimit(t *testing.T) {
 	str := func(v string) *string { return &v }
 	def, _ := workspace.Config{}.SemanticTimeLimitValue()
@@ -192,20 +246,21 @@ func TestGiveUpMessageNamesTheLimit(t *testing.T) {
 				h.slow.Store(int64(time.Hour))
 				openText(t, h.s, "file:///m.sv", inputDriven)
 				<-h.done
-				h.msgMu.Lock()
-				var shows []string
-				for _, m := range h.msgs {
-					if strings.HasPrefix(m, "show:") {
-						shows = append(shows, m)
+				shows := h.messages("show")
+				var logs []string
+				for _, m := range h.messages("log") {
+					if strings.Contains(m, "given up") {
+						logs = append(logs, m)
 					}
 				}
-				h.msgMu.Unlock()
-				if len(shows) != 1 {
-					t.Fatalf("%d messages shown, want 1: %q", len(shows), shows)
+				if len(shows) != 1 || len(logs) != 1 {
+					t.Fatalf("shown %q and logged %q, want one of each", shows, logs)
 				}
-				for _, want := range []string{"longer than " + tc.limit + " " + tc.from, `"semanticTimeLimit: 2m"`, "or 0 for no limit"} {
-					if !strings.Contains(shows[0], want) {
-						t.Errorf("%q does not say %q", shows[0], want)
+				for _, m := range []string{shows[0], logs[0]} {
+					for _, want := range []string{"longer than " + tc.limit + " " + tc.from, `"semanticTimeLimit: 2m"`, "or 0 for no limit", "restart the language server"} {
+						if !strings.Contains(m, want) {
+							t.Errorf("%q does not say %q", m, want)
+						}
 					}
 				}
 			})
