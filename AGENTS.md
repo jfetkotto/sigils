@@ -102,7 +102,9 @@ Diagnostics:
 - No pass runs while the workspace is being read (`beginIndexing` to
   `endIndexing`): over a partly read index it reports modules and names as
   missing that are only not read yet. What changed meanwhile is kept, and
-  `endIndexing` schedules the pass.
+  `endIndexing` schedules the pass. A later reading begins once its
+  filelists have been read, before it changes the index: until then the
+  index still holds the whole workspace.
 - During the first reading, no diagnostics are shown for a file published
   before the workspace's include directories and macros were set up, nor for
   a document opened by then (`holdSyntax` to `releaseSyntax`): a file parsed

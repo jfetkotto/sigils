@@ -25,14 +25,29 @@ import (
 // `+define+` are (re)wired into the index before scanning, so this pass's
 // own scans resolve `include and `ifdef against the current configuration
 // -- done on every call, not just once, since a filelist edit can change
-// either between rebuilds. Wired in *after* the discovery loop below, not
+// either between rebuilds. Wired in *after* discovery (in applyDiscovery), not
 // before: a FilelistProvider's IncludeDirs/Defines only reflect its own
 // last Files() call, which hasn't happened yet on entry to this function.
 func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer) []workspace.SourceFile {
+	return s.applyDiscovery(ctx, discoverer, s.discover(ctx, discoverer))
+}
+
+// discovery is what discover found: the source files, and whether the
+// workspace's roots could be listed at all.
+type discovery struct {
+	files []workspace.SourceFile
+	ok    bool
+}
+
+// discover lists the workspace's source files. It reads the filelists but not
+// the index, so it is split from applyDiscovery for indexAndWatch: while a
+// filelist is read again, the index still holds the whole workspace as it was
+// and the semantic pass can go on answering edits.
+func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) discovery {
 	roots, err := discoverer.Roots(ctx)
 	if err != nil {
 		s.log.Warningf("indexing: could not list workspace roots: %s", err)
-		return nil
+		return discovery{}
 	}
 
 	var all []workspace.SourceFile
@@ -44,6 +59,17 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		}
 		all = append(all, files...)
 	}
+	return discovery{files: all, ok: true}
+}
+
+// applyDiscovery is the part of buildIndex that changes the index: it sets up
+// the configuration found and scans the files. It returns found's files, or
+// nil if the roots could not be listed, when it changes nothing.
+func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discoverer, found discovery) []workspace.SourceFile {
+	if !found.ok {
+		return nil
+	}
+	all := found.files
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 		s.includes.Invalidate()
@@ -279,15 +305,23 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // Each reading is bracketed by beginIndexing and endIndexing, here and nowhere
 // else, so the semantic pass waits for it and the count stays balanced. The
 // first is begun before indexAndWatch returns, so the caller has closed the
-// gate before it handles another message.
+// gate before it handles another message: until then the index is empty or
+// partly read. A later reading is begun only once its discovery has returned,
+// before it changes the index: until then the index holds the whole workspace
+// as last read, so holding the pass would only delay diagnostics, and
+// indefinitely if a filelist could not be read.
 func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
 	s.holdSyntax()
 	s.beginIndexing()
 	go func() {
 		var prev map[string]bool
-		for {
+		for first := true; ; first = false {
+			found := s.discover(ctx, discoverer)
+			if !first {
+				s.beginIndexing()
+			}
 			var files []workspace.SourceFile
-			files, prev = s.rebuildIndex(ctx, discoverer, prev)
+			files, prev = s.applyRebuild(ctx, discoverer, found, prev)
 			s.endIndexing()
 
 			var filelists []string
@@ -298,7 +332,6 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 			if !s.watchFiles(ctx, files, filelists) {
 				return
 			}
-			s.beginIndexing()
 		}
 	}()
 }
@@ -311,7 +344,13 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 // file set (for arming watches) and the URI set to pass back as prev on
 // the next pass.
 func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discoverer, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
-	files := s.buildIndex(ctx, discoverer)
+	return s.applyRebuild(ctx, discoverer, s.discover(ctx, discoverer), prev)
+}
+
+// applyRebuild is the part of rebuildIndex that comes after discovery, and the
+// only part that changes the index.
+func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
+	files := s.applyDiscovery(ctx, discoverer, found)
 	files = append(files, s.scanIncludeDiscoveredFiles(ctx, files)...)
 
 	current := make(map[string]bool, len(files))
