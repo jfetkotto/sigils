@@ -83,10 +83,11 @@ const maxFilelistRetry = time.Minute
 // there but cannot be read is tried once more, and then only when it changes.
 // On macOS and the BSDs a file that comes and goes within moments may give no
 // event, and neither does a new file whose name sorts after that of a dangling
-// symlink in its directory. Where names ignore case, a file named in another
-// case than its own is read but its changes are not noticed. An edit's rescan
-// of a header's includer runs beside this, and if the includer changes on disk
-// just then it may be left out of date.
+// symlink in its directory. Where names ignore case or the Unicode form of an
+// accent, as on macOS, a file named otherwise than it is stored is read but its
+// changes are not noticed. An edit's rescan of a header's includer runs beside
+// this, and if the includer changes on disk just then it may be left out of
+// date.
 func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string, r *reading) bool {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -250,7 +251,10 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 			logicalPath, isSource := sourceByPath[event.Name]
 			if !isSource {
 				if event.Op&fsnotify.Create != 0 {
-					for _, uri := range s.index.MissedBy(pathToURI(event.Name)) {
+					// A scan that missed it may not be written yet: that one's
+					// report has it looked for again.
+					delete(headers.looked, event.Name)
+					for _, uri := range s.index.MissedBy(event.Name) {
 						rescan[uri] = true
 						armTimer()
 					}
@@ -361,7 +365,9 @@ func (s *Server) cascadeReindexDependents(ctx context.Context, changed []string,
 	add(also)
 	for _, uri := range changed {
 		add(s.index.Dependents(uri))
-		add(s.index.MissedBy(uri))
+		if path, err := uriToPath(uri); err == nil {
+			add(s.index.MissedBy(path))
+		}
 	}
 	forEachParallel(ctx, len(deps), func(i int) { s.reindexURI(deps[i]) })
 }

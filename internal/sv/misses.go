@@ -10,6 +10,15 @@ import (
 // the URI of the file it is written in.
 type IncludeMiss struct{ Included, From string }
 
+// mayNameFile reports whether an included name can be a file's. One that is
+// still being typed may end in a separator or "..", which only names a
+// directory: looking for it would have that directory watched.
+func mayNameFile(name string) bool {
+	name = filepath.ToSlash(name)
+	last := name[strings.LastIndex(name, "/")+1:]
+	return last != "" && last != "." && last != ".."
+}
+
 // missKey is what missedBy files a name under: its last element, in one case
 // because some filesystems (macOS by default) find a file by either.
 func missKey(name string) string {
@@ -32,7 +41,7 @@ func (ix *Index) recordMissesLocked(uri string, reads []includeRead) {
 	seen := map[IncludeMiss]bool{}
 	for _, read := range reads {
 		m := IncludeMiss{read.included, read.from}
-		if read.err == "" || seen[m] {
+		if read.err == "" || seen[m] || !mayNameFile(m.Included) {
 			continue
 		}
 		seen[m] = true
@@ -55,18 +64,20 @@ func (ix *Index) OnIncludes(f func(uri string)) {
 }
 
 // MissedBy returns the files whose last scan could not resolve an `include
-// that the file at uri may satisfy, going by its name alone: the files to scan
-// again when uri appears.
-func (ix *Index) MissedBy(uri string) []string {
+// that the file at path may satisfy, going by its name alone: the files to scan
+// again when it appears. It takes a path and not a URI, which may write the name
+// otherwise than an include does.
+func (ix *Index) MissedBy(path string) []string {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()
 	if len(ix.missedBy) == 0 {
 		return nil
 	}
-	return sortedKeys(ix.missedBy[missKey(uri)])
+	return sortedKeys(ix.missedBy[missKey(path)])
 }
 
-// Misses returns the unresolved includes of every file's last scan, by file.
+// Misses returns the unresolved includes of every file's last scan, by file,
+// but for those that cannot name a file.
 func (ix *Index) Misses() map[string][]IncludeMiss {
 	ix.mu.RLock()
 	defer ix.mu.RUnlock()

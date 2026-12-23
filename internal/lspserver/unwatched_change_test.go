@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jfetkotto/svparse/v2/ast"
+	protocol "github.com/tliron/glsp/protocol_3_16"
 
 	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
@@ -601,33 +602,43 @@ func waitForTree(t *testing.T, s *Server, path string) {
 	}
 }
 
-// A file that a reading drops while the macro timer's refresh is scanning it
-// stays dropped.
+// A file that is dropped while the macro timer's refresh is scanning it stays
+// dropped, whether a reading drops it or the watcher.
 func TestFileDroppedWhileTheMacroTimerScansIt(t *testing.T) {
-	s, dir, d := unwatchedWorkspace(t)
-	top := filepath.Join(dir, "top.f")
-	writeFileT(t, top, "extra.sv\nleaf.sv\n")
-	writeFileT(t, filepath.Join(dir, "leaf.sv"), "module leaf;\nendmodule\n`ifdef USE\n`endif\n")
-	armed := make(chan struct{}, 8)
-	s.watchArmed = func() { armed <- struct{}{} }
-	startReading(t, s, d)
-	waitArmed(t, armed)
-	scanning := make(chan struct{})
-	afterScanOf(t, filepath.Join(dir, "leaf.sv"), func() {
-		writeFileT(t, top, "extra.sv\n")
-		select { // the scan is written last if a reading can overtake it
-		case <-armed:
-		case <-time.After(200 * time.Millisecond):
-		}
-		close(scanning)
-	})
-	writeFileT(t, filepath.Join(dir, "extra.sv"), "`define USE\nmodule extra;\nendmodule\n")
-	<-scanning
-	waitForModule(t, s, "leaf", false)
-	s.syncMu.Lock() // the refresh has ended
-	defer s.syncMu.Unlock()
-	if _, ok := s.index.Lookup("leaf"); ok {
-		t.Error("leaf.sv is back in the index")
+	for _, how := range []string{"not listed any more", "deleted"} {
+		t.Run(how, func(t *testing.T) {
+			s, dir, d := unwatchedWorkspace(t)
+			top, leaf := filepath.Join(dir, "top.f"), filepath.Join(dir, "leaf.sv")
+			writeFileT(t, top, "extra.sv\nleaf.sv\n")
+			writeFileT(t, leaf, "module leaf;\nendmodule\n`ifdef USE\n`endif\n")
+			armed := make(chan struct{}, 8)
+			s.watchArmed = func() { armed <- struct{}{} }
+			startReading(t, s, d)
+			waitArmed(t, armed)
+			scanning := make(chan struct{})
+			afterScanOf(t, leaf, func() {
+				if how == "deleted" {
+					removeT(t, leaf)
+				} else {
+					writeFileT(t, top, "extra.sv\n")
+				}
+				// The scan is written last if the drop can overtake it.
+				for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+					if _, ok := s.index.Lookup("leaf"); !ok {
+						break
+					}
+				}
+				close(scanning)
+			})
+			writeFileT(t, filepath.Join(dir, "extra.sv"), "`define USE\nmodule extra;\nendmodule\n")
+			<-scanning
+			waitForModule(t, s, "leaf", false)
+			s.syncMu.Lock() // the refresh has ended
+			defer s.syncMu.Unlock()
+			if _, ok := s.index.Lookup("leaf"); ok {
+				t.Error("leaf.sv is back in the index")
+			}
+		})
 	}
 }
 
@@ -667,4 +678,91 @@ func TestHeaderOfAnUnlistedFile(t *testing.T) {
 	if hasTree(s, header) {
 		t.Error("own.svh was scanned for itself")
 	}
+}
+
+// A header whose name is written otherwise in a URI is found when it appears,
+// at first and after its deletion was handled.
+func TestHeaderWithAnEscapedNameAppears(t *testing.T) {
+	for _, name := range []string{"my defs.svh", "d\u00e9fs.svh", "a#b.svh", "a%b.svh", "a%20b.svh", "a?b.svh"} {
+		t.Run(name, func(t *testing.T) {
+			s, dir, d := unwatchedWorkspace(t)
+			header := filepath.Join(dir, name)
+			writeFileT(t, filepath.Join(dir, "leaf.sv"), "`include \""+name+"\"\n`ifdef FOUND\nmodule found;\nendmodule\n`endif\n")
+			armed := make(chan struct{}, 8)
+			s.watchArmed = func() { armed <- struct{}{} }
+			startReading(t, s, d)
+			waitArmed(t, armed)
+			writeFileT(t, header, "`define FOUND\n")
+			waitForModule(t, s, "found", true)
+			removeT(t, header)
+			waitForModule(t, s, "found", false)
+			writeFileT(t, header, "`define FOUND\n// back\n")
+			waitForModule(t, s, "found", true)
+		})
+	}
+}
+
+// A listed file that was open while the workspace was read, and is closed and
+// then changes on disk before it is watched, is read again.
+func TestOpenFileClosedAndChangedBeforeWatching(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	leaf := filepath.Join(dir, "leaf.sv")
+	openText(t, s, pathToURI(leaf), "module leaf;\nendmodule\n")
+	d.beforeWatch = func() {
+		if err := s.TextDocumentDidClose(nil, &protocol.DidCloseTextDocumentParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: pathToURI(leaf)},
+		}); err != nil {
+			t.Error(err)
+		}
+		writeFileT(t, leaf, "module rewritten;\nendmodule\n")
+	}
+	startReading(t, s, d)
+	waitForModule(t, s, "rewritten", true)
+}
+
+// An include that is still being typed and cannot name a file yet has nothing
+// watched: ".." would have the whole parent directory watched.
+func TestUnfinishedIncludeIsNotLookedFor(t *testing.T) {
+	s, dir, _ := unwatchedWorkspace(t)
+	s.index.SetIncludeResolverFactory(newBufferedIncludeResolverFactory([]string{dir}, s.includes, s.openText))
+	for _, name := range []string{".", "..", "/", "../", "../..", "sub/", "sub/.", "/usr/"} {
+		s.index.SetFile(pathToURI(filepath.Join(dir, "leaf.sv")), "`include \""+name+"\"\n")
+		h := headerWatch{s: s, includeDirs: []string{dir}, looked: map[string]bool{}}
+		h.look(t.Context(), func(watched string) { t.Errorf("%q: %s is watched", name, watched) }, map[string]bool{})
+	}
+	s.index.SetFile(pathToURI(filepath.Join(dir, "leaf.sv")), "`include \"../h\"\n")
+	h := headerWatch{s: s, looked: map[string]bool{}}
+	watched := 0
+	h.look(t.Context(), func(string) { watched++ }, map[string]bool{})
+	if watched != 1 {
+		t.Errorf("%d directories watched for a name that may be a file's, want 1", watched)
+	}
+}
+
+// An edit's scan that missed a header is written after the header's creation
+// was handled, and is still made good.
+func TestHeaderCreatedWhileAnEditIsScanned(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	leaf := pathToURI(filepath.Join(dir, "leaf.sv"))
+	text := "`include \"late.svh\"\n`ifdef LATE\nmodule late;\nendmodule\n`endif\n"
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	openText(t, s, leaf, text)
+	for _, module := range []string{"first", "second", "third"} { // until the header has been looked for
+		writeFileT(t, filepath.Join(dir, "top.sv"), "module "+module+";\nendmodule\n")
+		waitForModule(t, s, module, true)
+	}
+	var called atomic.Bool
+	hook := func(uri string) {
+		if uri == leaf && called.CompareAndSwap(false, true) {
+			writeFileT(t, filepath.Join(dir, "late.svh"), "`define LATE\n")
+			waitForModule(t, s, "late", true)
+		}
+	}
+	sv.AfterScanHook.Store(&hook)
+	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	changeWhole(t, s, leaf, 2, text+"// edited\n")
+	waitForModule(t, s, "late", true)
 }

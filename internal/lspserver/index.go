@@ -124,11 +124,14 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		// disk, but it's re-scanned through SetFile like everything else
 		// rather than left untouched with whatever config was active at
 		// its last keystroke.
+		//
+		// It is stamped all the same: it may be closed, and then change on
+		// disk, before it is watched.
+		found.stamps.noteFile(file)
 		if s.scanOpenBuffer(uri) {
 			indexed.Add(1)
 			return
 		}
-		found.stamps.noteFile(file)
 		data, err := os.ReadFile(file.ResolvedPath)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s: %s", file.ResolvedPath, err)
