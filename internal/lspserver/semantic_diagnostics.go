@@ -23,9 +23,11 @@ const defaultSemanticDebounce = 200 * time.Millisecond
 // faster than this just reruns it: scoping buys nothing there.
 const defaultScopedAfter = 300 * time.Millisecond
 
-// bootstrapFiles is how many files must have changed at once, as they do while
-// a workspace is first indexed, for the first semantic pass to answer for the
-// open documents before it does the whole workspace.
+// bootstrapFiles is how many files must have changed at once, as they do when
+// a workspace is read (or a header many files include is saved, or a checkout
+// the watcher sees), for the semantic pass to answer for the open documents
+// before it does the whole workspace, with no pass scoped to every changed
+// file: that would check most of the workspace, and the full pass again.
 const bootstrapFiles = 200
 
 // openDocuments returns the open documents that are indexed files.
@@ -41,7 +43,10 @@ func (s *Server) openDocuments() map[string]bool {
 
 // defaultSemanticFullDelay is how long after the last edit the full pass comes
 // back, to refresh the files a scoped pass leaves alone (a change to a module
-// can alter what is wrong in the places that instantiate it).
+// can alter what is wrong in the places that instantiate it). It exists for
+// typing, so that a burst of keystrokes costs one full pass: the full pass that
+// follows a pass for the open documents after many files changed at once runs
+// straight away, since a reading is not an edit.
 const defaultSemanticFullDelay = 2 * time.Second
 
 // scheduleSemantic arranges for the semantic diagnostics to be recomputed
@@ -114,28 +119,42 @@ func (s *Server) refreshSemantic() {
 	dirty := s.semDirty
 	s.semDirty = make(map[string]bool)
 	scoped := !s.semForceFull && s.semHaveFull && len(dirty) > 0 && s.semLastFull > s.semScopedAfter
-	// The first pass of a big workspace, when indexing has just finished and
-	// every file counts as changed, answers for the open documents first: the
-	// full pass then follows. Without an open document there is no one waiting.
-	if !scoped && !s.semHaveFull && !s.semForceFull && len(dirty) > bootstrapFiles {
+	// When many files changed at once (see bootstrapFiles) on the first pass, or
+	// on a pass that would be scoped anyway, the open documents are answered
+	// first and the full pass follows at once on this goroutine, reusing the
+	// design the first part elaborated. With no open document no one is
+	// waiting, so the full pass alone runs.
+	openFirst := false
+	if (scoped || (!s.semHaveFull && !s.semForceFull)) && len(dirty) > bootstrapFiles {
 		if open := s.openDocuments(); len(open) > 0 {
-			dirty, scoped = open, true
+			dirty, scoped, openFirst = open, true, true
 			s.semHaveFull, s.semLastFull = true, max(s.semLastFull, s.semScopedAfter+1)
+		} else {
+			scoped = false
 		}
 	}
 	s.semForceFull = false
 	s.mu.Unlock()
-	if scoped {
-		s.refreshScoped(dirty)
-		return
+	if !scoped {
+		s.refreshFull(false)
+	} else if s.refreshScoped(dirty, !openFirst) && openFirst {
+		s.refreshFull(true)
 	}
-	s.refreshFull()
 }
 
-func (s *Server) refreshFull() {
+// refreshFull runs the full pass and publishes every file whose list changed.
+// followUp is set for the full pass that follows the open documents' pass at
+// once. Cancelled by an edit, that one only arms the full pass, as a scoped
+// pass does: the edit has scheduled its own pass, which should answer for the
+// edited file quickly rather than be made a full one.
+func (s *Server) refreshFull(followUp bool) {
 	start := time.Now()
 	byFile, gen := s.sem.Diagnostics()
 	if gen != s.index.ASTGeneration() {
+		if followUp {
+			s.armFullPass()
+			return
+		}
 		// The index changed while the checks ran: discard the result, and make
 		// sure the retry is a full pass.
 		s.mu.Lock()
@@ -173,8 +192,9 @@ func (s *Server) refreshFull() {
 }
 
 // refreshScoped analyses only the files in dirty and publishes those that
-// changed, then arms the full pass.
-func (s *Server) refreshScoped(dirty map[string]bool) {
+// changed, then, if arm is set, arms the full pass. It reports whether the
+// pass completed; if not, dirty is kept for the pass it schedules.
+func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 	byFile, gen := s.sem.DiagnosticsFor(dirty)
 	if byFile == nil || gen != s.index.ASTGeneration() {
 		s.mu.Lock()
@@ -183,7 +203,7 @@ func (s *Server) refreshScoped(dirty map[string]bool) {
 		}
 		s.mu.Unlock()
 		s.scheduleSemantic()
-		return
+		return false
 	}
 	s.mu.Lock()
 	var changed []string
@@ -201,7 +221,10 @@ func (s *Server) refreshScoped(dirty map[string]bool) {
 	}
 	s.mu.Unlock()
 	s.publish(changed)
-	s.armFullPass()
+	if arm {
+		s.armFullPass()
+	}
+	return true
 }
 
 // beginIndexing holds the semantic pass back while the workspace is read. The

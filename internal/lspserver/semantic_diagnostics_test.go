@@ -2,12 +2,16 @@ package lspserver
 
 import (
 	"fmt"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -241,27 +245,108 @@ func TestSmallWorkspacesKeepTheFullPass(t *testing.T) {
 }
 
 // While a big workspace is first indexed every file counts as changed; the
-// first pass answers for the open documents, then the full pass follows.
+// first pass answers for the open documents, then at once for the rest: the
+// full pass waits for no timer, since a reading is not an edit.
 func TestFirstPassOfABigWorkspaceAnswersForOpenDocumentsFirst(t *testing.T) {
 	h := newSemanticHarness(t)
 	h.s.semanticDebounce = 300 * time.Millisecond // indexing finishes well inside it
-	h.s.semFullDelay = 60 * time.Millisecond
+	h.s.semFullDelay = time.Hour                  // a full pass armed on a timer would not come within the test
 	openText(t, h.s, "file:///open.sv", "module open_m(input x);\n  assign x = 1'b0;\nendmodule\n")
 	var touched []string
 	touched = append(touched, h.s.index.SetFile("file:///open.sv", "module open_m(input x);\n  assign x = 1'b0;\nendmodule\n")...)
+	touched = append(touched, h.s.index.SetFile("file:///closed.sv", "module closed_m(input x);\n  assign x = 1'b0;\nendmodule\n")...)
 	for i := 0; i < bootstrapFiles+10; i++ {
 		touched = append(touched, h.s.index.SetFile(fmt.Sprintf("file:///f%03d.sv", i), fmt.Sprintf("module m%03d(input a, output b);\n  assign b = a;\nendmodule\n", i))...)
 	}
 	h.s.publishDiagnostics(touched)
 	h.wait(t)
-	if got := h.diagnostics("file:///open.sv"); len(got) != 1 {
-		t.Fatalf("the open document should be answered first, got %+v", got)
+	for _, uri := range []string{"file:///open.sv", "file:///closed.sv"} {
+		if got := h.diagnostics(uri); len(got) != 1 {
+			t.Errorf("%s: got %+v", uri, got)
+		}
 	}
 	h.s.mu.Lock()
-	pending := h.s.semFullPending
+	pending, armed := h.s.semFullPending, h.s.semFullTimer != nil
 	h.s.mu.Unlock()
-	if !pending {
-		t.Fatal("the first pass should have been the scoped one, with the full pass armed")
+	if pending || armed {
+		t.Fatal("the full pass was armed on a timer, not run")
 	}
-	h.wait(t) // the full pass
+}
+
+// An edit during the full pass that follows the open documents' pass ends it,
+// and is answered as any edit is: by a pass scoped to the edited file, with
+// the full pass armed for semFullDelay after it, not by a full pass at once.
+// The clock is synctest's, so the delays cost nothing.
+func TestEditDuringTheFollowUpFullPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const openURI, userURI = "file:///open.sv", "file:///user.sv"
+		h := newSemanticHarness(t)
+		var mu sync.Mutex
+		var events []string // "open:" or "user:" and the codes published, "|" at the end of each pass
+		record := func(e string) {
+			mu.Lock()
+			events = append(events, e)
+			mu.Unlock()
+		}
+		h.s.semanticDone = func() {
+			record("|")
+			h.done <- struct{}{}
+		}
+		h.s.setNotify(func(method string, params any) {
+			if p, ok := params.(protocol.PublishDiagnosticsParams); ok && (p.URI == openURI || p.URI == userURI) {
+				record(fmt.Sprintf("%s:%v", p.URI[len("file:///"):len(p.URI)-len(".sv")], diagnosticCodes(p.Diagnostics)))
+			}
+		})
+		entered, release := make(chan struct{}), make(chan struct{})
+		var first atomic.Bool
+		first.Store(true)
+		hook := func(full bool) {
+			if full && first.CompareAndSwap(true, false) {
+				close(entered)
+				<-release
+			}
+		}
+		semantic.PassHook.Store(&hook)
+		t.Cleanup(func() { semantic.PassHook.Store(nil) })
+
+		openText(t, h.s, openURI, "module leaf(input a);\nendmodule\n")
+		touched := h.s.index.SetFile(userURI, "module user;\n  logic x;\n  leaf l(.a(x));\nendmodule\n")
+		for i := 0; i < bootstrapFiles+10; i++ {
+			touched = append(touched, h.s.index.SetFile(fmt.Sprintf("file:///f%03d.sv", i), fmt.Sprintf("module m%03d(input a, output b);\n  assign b = a;\nendmodule\n", i))...)
+		}
+		h.s.publishDiagnostics(touched)
+
+		<-entered // the full pass that follows the open document's
+		mu.Lock()
+		from := len(events)
+		mu.Unlock()
+		changeWhole(t, h.s, openURI, 2, "module leaf(input b);\n  initial b = 1'b0;\nendmodule\n")
+		edited := time.Now()
+		close(release)
+		h.wait(t) // the first pass, its full part ended by the edit
+		h.wait(t) // the edit's pass
+		h.s.mu.Lock()
+		forced, pending := h.s.semForceFull, h.s.semFullPending
+		h.s.mu.Unlock()
+		if forced || !pending {
+			t.Errorf("after the edit's pass: semForceFull %v, semFullPending %v; want a scoped pass with the full pass armed", forced, pending)
+		}
+		mu.Lock()
+		afterEdit := slices.Clone(events[from:])
+		mu.Unlock()
+		if want := []string{"|", "open:[assign-to-input]", "|"}; !slices.Equal(afterEdit, want) {
+			t.Errorf("up to the edit's pass, published %q, want %q", afterEdit, want)
+		}
+
+		h.wait(t) // the full pass
+		if elapsed := time.Since(edited); elapsed < h.s.semFullDelay {
+			t.Errorf("the full pass came %v after the edit, want at least %v", elapsed, h.s.semFullDelay)
+		}
+		mu.Lock()
+		full := slices.Clone(events[from+len(afterEdit):])
+		mu.Unlock()
+		if want := []string{"user:[unknown-port]", "|"}; !slices.Equal(full, want) {
+			t.Errorf("the full pass published %q, want %q", full, want)
+		}
+	})
 }

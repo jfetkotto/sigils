@@ -2,6 +2,7 @@ package lspserver
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -193,6 +194,122 @@ func TestRereadScanHoldsPasses(t *testing.T) {
 	if slices.Contains(seen, "duplicate-definition") {
 		t.Errorf("swapping the modules of two files published %v", seen)
 	}
+}
+
+// rereadBig reads a workspace of more than bootstrapFiles files, opening
+// top.sv if open, then makes the workspace count as slow (so passes are scoped)
+// and reads it again. The second reading adds the module top.sv instantiates,
+// and other.sv, a closed file with an error. It returns what was published for
+// the two files from the reading again until its first pass ended: "top:" or
+// "other:" and the codes, and "|" at the end of the pass.
+func rereadBig(t *testing.T, open bool) (*semanticHarness, []string) {
+	t.Helper()
+	dir := t.TempDir()
+	source := func(name, text string) workspace.SourceFile {
+		path := filepath.Join(dir, name)
+		writeFileT(t, path, text)
+		return workspace.SourceFile{LogicalPath: path, ResolvedPath: evalSymT(t, path)}
+	}
+	const top = "module top;\n  leaf u();\nendmodule\n"
+	topFile := source("top.sv", top)
+	files := []workspace.SourceFile{topFile}
+	for i := 0; i < bootstrapFiles+10; i++ {
+		files = append(files, source(fmt.Sprintf("f%03d.sv", i), fmt.Sprintf("module m%03d(input a, output b);\n  assign b = a;\nendmodule\n", i)))
+	}
+	other := source("other.sv", "module other(input x);\n  assign x = 1'b0;\nendmodule\n")
+	second := append(slices.Clone(files), source("leaf.sv", "module leaf;\nendmodule\n"), other)
+	topURI, otherURI := pathToURI(topFile.LogicalPath), pathToURI(other.LogicalPath)
+
+	h := newSemanticHarness(t)
+	h.s.semScopedAfter = time.Hour // until the reading again, every pass is the full one
+	var mu sync.Mutex
+	var events []string
+	record := func(e string) {
+		mu.Lock()
+		events = append(events, e)
+		mu.Unlock()
+	}
+	h.s.semanticDone = func() {
+		record("|")
+		h.done <- struct{}{}
+	}
+	h.s.setNotify(func(method string, params any) {
+		p, ok := params.(protocol.PublishDiagnosticsParams)
+		if !ok {
+			return
+		}
+		h.mu.Lock()
+		h.last[p.URI] = p.Diagnostics
+		h.mu.Unlock()
+		switch p.URI {
+		case topURI:
+			record(fmt.Sprintf("top:%v", diagnosticCodes(p.Diagnostics)))
+		case otherURI:
+			record(fmt.Sprintf("other:%v", diagnosticCodes(p.Diagnostics)))
+		}
+	})
+	d := &rereadDiscoverer{second: second}
+	d.files = files
+	changeFilelist := startRereadable(t, h, d)
+	if open {
+		openText(t, h.s, topURI, top) // as read, so it is not scanned again and no pass follows
+	}
+	if codes := diagnosticCodes(h.diagnostics(topURI)); !slices.Contains(codes, "unknown-module") {
+		t.Fatalf("before the reading again, top.sv was shown %v", codes)
+	}
+
+	// From here the workspace counts as slow, so later passes are scoped. A
+	// full pass armed on a timer would not come within the test.
+	h.s.mu.Lock()
+	h.s.semScopedAfter, h.s.semFullDelay = 0, time.Hour
+	h.s.mu.Unlock()
+	mu.Lock()
+	from := len(events)
+	mu.Unlock()
+	changeFilelist()
+	h.wait(t) // the pass endIndexing schedules
+
+	mu.Lock()
+	defer mu.Unlock()
+	return h, slices.Clone(events[from:])
+}
+
+// After a reading again that changes most of a big workspace, as on the first
+// reading, the pass answers for the open documents and then at once for the
+// rest: the full pass waits for no timer, since a reading is not an edit.
+func TestRereadAnswersOpenDocumentsFirst(t *testing.T) {
+	h, got := rereadBig(t, true)
+	want := []string{"top:[]", "other:[assign-to-input]", "|"}
+	if !slices.Equal(got, want) {
+		t.Errorf("after the reading again, published %q, want %q", got, want)
+	}
+	if h.s.fullPassPending() {
+		t.Error("the full pass was armed on a timer, not run")
+	}
+}
+
+// With no document open, a reading again of a big workspace makes one full
+// pass, not a pass scoped to every file it changed and then a full one.
+func TestRereadWithNoOpenDocumentMakesOneFullPass(t *testing.T) {
+	h, got := rereadBig(t, false)
+	if len(got) == 0 {
+		t.Fatal("nothing was recorded")
+	}
+	// A full pass publishes in no particular order.
+	slices.Sort(got[:len(got)-1])
+	want := []string{"other:[assign-to-input]", "top:[]", "|"}
+	if !slices.Equal(got, want) {
+		t.Errorf("after the reading again, published %q, want %q", got, want)
+	}
+	if h.s.fullPassPending() {
+		t.Error("the pass was a scoped one, with the full pass armed after it")
+	}
+}
+
+func (s *Server) fullPassPending() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.semFullPending
 }
 
 func diagnosticCodes(ds []protocol.Diagnostic) []string {
