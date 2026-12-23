@@ -10,11 +10,13 @@ package semantic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/jfetkotto/svparse/v2/ast"
 	"github.com/jfetkotto/svparse/v2/diag"
@@ -77,10 +79,19 @@ type Service struct {
 	cfgGen           uint64
 	seenCfg          uint64 // the cfgGen the cached results are for; guarded by mu
 
-	// runMu guards the pass now running, so Edited can cancel it.
+	// limits bound how long a pass runs (see SetPassLimits); guarded by cfgMu.
+	limits PassLimits
+
+	// runMu guards the pass now running, so Edited can cancel it, and the
+	// record of the last pass given up for running past limits.Abandon:
+	// gaveUp says there is one, for generation gaveUpGen under settings
+	// gaveUpCfg. No pass runs again over the same workspace and settings.
 	runMu      sync.Mutex
 	cancelRun  context.CancelFunc
 	runningGen uint64
+	gaveUp     bool
+	gaveUpGen  uint64
+	gaveUpCfg  uint64
 
 	nav    *navIndex // see navigate.go
 	navGen uint64
@@ -516,18 +527,102 @@ func (s *Service) cancelStale() {
 	}
 }
 
-// running is a context for a pass over generation gen, cancelled by Edited.
+// PassLimits bound how long a diagnostics pass runs. The limit only ends a
+// pass, which then keeps and publishes nothing, as when an edit ends it: no
+// limit decides what is published, so a file never shows part of its findings
+// because a pass was slow.
+type PassLimits struct {
+	// Notice is how long a pass runs before Slow is called, once, on a
+	// goroutine of its own, so that the user learns why nothing is shown yet.
+	// Zero calls nothing.
+	Notice time.Duration
+	Slow   func(elapsed time.Duration)
+	// Abandon is how long a pass runs before it is given up. Zero is no limit.
+	// A pass given up is not run again until the workspace or the settings
+	// change (see Abandoned): it would only take as long again.
+	Abandon time.Duration
+}
+
+// SetPassLimits sets the limits of the passes that start after it. A pass
+// already given up may run again, since the new limit may let it finish.
+func (s *Service) SetPassLimits(l PassLimits) {
+	s = s.checker
+	s.cfgMu.Lock()
+	s.limits = l
+	s.cfgMu.Unlock()
+	s.runMu.Lock()
+	s.gaveUp = false
+	s.runMu.Unlock()
+}
+
+// errTooLong is the cause of a pass's context when it ran past the limit.
+var errTooLong = errors.New("the pass ran past its time limit")
+
+// Abandoned reports whether a pass over generation gen was given up for
+// running past the limit, under the settings now in force. Until either
+// changes, every pass over it returns at once with nothing, and a caller
+// should not schedule another.
+func (s *Service) Abandoned(gen uint64) bool {
+	s = s.checker
+	s.cfgMu.Lock()
+	cfg := s.cfgGen
+	s.cfgMu.Unlock()
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.gaveUp && s.gaveUpGen == gen && s.gaveUpCfg == cfg
+}
+
+// running is a context for a pass over generation gen, cancelled by Edited,
+// and by the limit with errTooLong as its cause.
 func (s *Service) running(gen uint64) (context.Context, func()) {
+	s.cfgMu.Lock()
+	l := s.limits
+	s.cfgMu.Unlock()
 	ctx, cancel := context.WithCancel(context.Background())
+	run, stop := ctx, context.CancelFunc(func() {})
+	if l.Abandon > 0 {
+		run, stop = context.WithTimeoutCause(ctx, l.Abandon, errTooLong)
+	}
 	s.runMu.Lock()
 	s.cancelRun, s.runningGen = cancel, gen
 	s.runMu.Unlock()
 	s.cancelStale() // it may have changed before there was anything to cancel
-	return ctx, func() {
+	var notice *time.Timer
+	if l.Notice > 0 && l.Slow != nil {
+		start := time.Now()
+		notice = time.AfterFunc(l.Notice, func() {
+			if run.Err() == nil {
+				l.Slow(time.Since(start))
+			}
+		})
+	}
+	return run, func() {
+		if notice != nil {
+			notice.Stop()
+		}
 		s.runMu.Lock()
 		s.cancelRun = nil
 		s.runMu.Unlock()
+		stop()
 		cancel()
+	}
+}
+
+// givenUp reports whether a pass over generation gen under settings cfg was
+// given up.
+func (s *Service) givenUp(gen, cfg uint64) bool {
+	s.runMu.Lock()
+	defer s.runMu.Unlock()
+	return s.gaveUp && s.gaveUpGen == gen && s.gaveUpCfg == cfg
+}
+
+// noteGivenUp records that the pass over generation gen under settings cfg
+// was given up, if run ended at the limit.
+func (s *Service) noteGivenUp(run context.Context, gen, cfg uint64) {
+	if errors.Is(context.Cause(run), errTooLong) {
+		s.runMu.Lock()
+		s.gaveUp, s.gaveUpGen, s.gaveUpCfg = true, gen, cfg
+		s.runMu.Unlock()
 	}
 }
 
@@ -570,10 +665,19 @@ func (s *Service) diagnosticsFor(files map[string]bool) (byFile map[string][]dia
 var PassHook atomic.Pointer[func(full bool)]
 
 // computeLocked runs the checks over files (all, if nil) and groups what they
-// find by file. ok is false if an edit cancelled it.
+// find by file. ok is false if an edit cancelled it, or it ran past the limit
+// (now or before, for this generation and settings).
 func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[string][]diag.Diagnostic, ok bool) {
+	if s.givenUp(s.gen, s.seenCfg) {
+		return nil, false // see Abandoned
+	}
 	run, done := s.running(s.gen)
-	defer done()
+	defer func() {
+		if !ok { // a pass that finished is kept, however late
+			s.noteGivenUp(run, s.gen, s.seenCfg)
+		}
+		done()
+	}()
 	if hook := PassHook.Load(); hook != nil {
 		(*hook)(files == nil)
 	}
@@ -593,12 +697,13 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	}
 	set.AddAll(s.model.CheckNamesIn(files))
 	// Elaboration finds what only the instance tree shows: modules that are not
-	// defined, port and parameter mismatches. It has no time limit: a limit
-	// would make what a file shows depend on how fast the pass happened to
-	// run, and a stopped elaboration leaves no design to lint or to continue
-	// from. Only an edit ends it early, and then the pass keeps nothing.
-	// svparse's own limits (instances, depth, generate iterations) bound a
-	// runaway design, and say so in a diagnostic.
+	// defined, port and parameter mismatches. Nothing stops it part way to
+	// report what it has: that would make what a file shows depend on how fast
+	// the pass happened to run, and a stopped elaboration leaves no design to
+	// lint or to continue from. An edit, or the pass's time limit (see
+	// PassLimits), ends it early, and then the pass keeps nothing. svparse's
+	// own limits (instances, depth, generate iterations) bound a runaway
+	// design, and say so in a diagnostic.
 	if run.Err() != nil {
 		return nil, false
 	}

@@ -1,6 +1,7 @@
 package lspserver
 
 import (
+	"fmt"
 	"time"
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -48,6 +49,83 @@ func (s *Server) openDocuments() map[string]bool {
 // follows a pass for the open documents after many files changed at once runs
 // straight away, since a reading is not an edit.
 const defaultSemanticFullDelay = 2 * time.Second
+
+// semanticNotice is how long a semantic pass runs before the client is told
+// that it is still running, so that a user who sees no diagnostics yet knows
+// why. Long enough that most workspaces never see it.
+const semanticNotice = 10 * time.Second
+
+// setPassLimit gives the semantic service the workspace's time limit, and
+// the notice to send when a pass is slow. A limit that does not parse is
+// reported and replaced by the default.
+func (s *Server) setPassLimit(cfg workspace.Config) {
+	limit, err := cfg.SemanticTimeLimitValue()
+	source := "the default limit"
+	switch {
+	case err != nil:
+		s.log.Warningf("ignoring semanticTimeLimit in %s: %s; using %s", workspace.ConfigFileName, err, workspace.DefaultSemanticTimeLimit)
+		source = fmt.Sprintf("the default limit, as semanticTimeLimit in %s is not a duration", workspace.ConfigFileName)
+	case cfg.SemanticTimeLimit != nil:
+		source = fmt.Sprintf("semanticTimeLimit in %s", workspace.ConfigFileName)
+	}
+	s.mu.Lock()
+	s.semGaveUpShown, s.semGaveUpLogged = false, false // a new session shows it again
+	s.semLimit, s.semLimitSource = limit, source
+	s.mu.Unlock()
+	s.sem.SetPassLimits(semantic.PassLimits{Notice: semanticNotice, Slow: s.slowPass, Abandon: limit})
+}
+
+// slowPass tells the client, once for a pass, that the semantic pass is
+// still running. It is window/logMessage, not progress: reporting progress
+// the server starts needs window/workDoneProgress/create, a request whose
+// reply must arrive before the first $/progress (LSP 3.17), and the pass
+// would wait on the connection's reader, which the dispatcher holds while a
+// message is handled alone.
+func (s *Server) slowPass(elapsed time.Duration) {
+	msg := fmt.Sprintf("the semantic diagnostics have been running for %s; the ones already shown stay until they finish", elapsed.Round(time.Second))
+	s.log.Info(msg)
+	if notify := s.getNotify(); notify != nil {
+		notify(protocol.ServerWindowLogMessage, &protocol.LogMessageParams{Type: protocol.MessageTypeInfo, Message: "sigils: " + msg})
+	}
+}
+
+// gaveUp reports whether the semantic pass over the index as it is now was
+// given up for running past the time limit; if so it must not be scheduled
+// again, as it would only run as long again. The first time for a
+// generation it tells the user which limit applied and where it came from,
+// and how to change it, with window/logMessage, and the first time in a
+// session also with window/showMessage: a design that always runs past the
+// limit would otherwise pop up a message after every edit. A new generation
+// of the index (an edit, a change on disk to a file that is not open, a
+// reading again of the workspace) is checked again; saving an open file
+// changes nothing in the index, so it does not.
+func (s *Server) gaveUp() bool {
+	gen := s.index.ASTGeneration()
+	if !s.sem.Abandoned(gen) {
+		return false
+	}
+	s.mu.Lock()
+	said := s.semGaveUpLogged && s.semGaveUpGen == gen
+	show := !s.semGaveUpShown
+	s.semGaveUpGen, s.semGaveUpLogged, s.semGaveUpShown = gen, true, true
+	limit, source := s.semLimit, s.semLimitSource
+	s.mu.Unlock()
+	if said {
+		return true
+	}
+	msg := fmt.Sprintf("the semantic diagnostics were given up after running for longer than %s (%s). "+
+		"The diagnostics already shown are kept, and the checks run again after the next edit, change on disk to a file that is not open, or reading of the workspace. "+
+		"To allow longer, set semanticTimeLimit in %s (for example \"semanticTimeLimit: 2m\"), or 0 for no limit, and restart the language server, which reads the setting when it starts",
+		limit, source, workspace.ConfigFileName)
+	s.log.Warning(msg)
+	if notify := s.getNotify(); notify != nil {
+		notify(protocol.ServerWindowLogMessage, &protocol.LogMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
+		if show {
+			notify(protocol.ServerWindowShowMessage, &protocol.ShowMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
+		}
+	}
+	return true
+}
 
 // scheduleSemantic arranges for the semantic diagnostics to be recomputed
 // once the index has been quiet for semanticDebounce. It is a no-op before
@@ -146,11 +224,16 @@ func (s *Server) refreshSemantic() {
 // followUp is set for the full pass that follows the open documents' pass at
 // once. Cancelled by an edit, that one only arms the full pass, as a scoped
 // pass does: the edit has scheduled its own pass, which should answer for the
-// edited file quickly rather than be made a full one.
+// edited file quickly rather than be made a full one. Given up at the time
+// limit, no pass is scheduled or armed: the next change to the workspace does
+// that.
 func (s *Server) refreshFull(followUp bool) {
 	start := time.Now()
 	byFile, gen := s.sem.Diagnostics()
 	if gen != s.index.ASTGeneration() {
+		if byFile == nil && s.gaveUp() {
+			return
+		}
 		if followUp {
 			s.armFullPass()
 			return
@@ -193,7 +276,8 @@ func (s *Server) refreshFull(followUp bool) {
 
 // refreshScoped analyses only the files in dirty and publishes those that
 // changed, then, if arm is set, arms the full pass. It reports whether the
-// pass completed; if not, dirty is kept for the pass it schedules.
+// pass completed; if not, dirty is kept for the pass it schedules, or, if it
+// was given up at the time limit, for the pass the next change schedules.
 func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 	byFile, gen := s.sem.DiagnosticsFor(dirty)
 	if byFile == nil || gen != s.index.ASTGeneration() {
@@ -202,6 +286,9 @@ func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 			s.semDirty[uri] = true
 		}
 		s.mu.Unlock()
+		if byFile == nil && s.gaveUp() {
+			return false
+		}
 		s.scheduleSemantic()
 		return false
 	}

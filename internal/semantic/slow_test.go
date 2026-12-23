@@ -2,6 +2,7 @@ package semantic
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -25,8 +26,8 @@ func codesOf(ds []diag.Diagnostic) map[string]bool {
 }
 
 // However long elaboration takes, a pass reports what it would have reported
-// had it been quick: only an edit ends it early. The clock is synctest's, so
-// the minute costs nothing.
+// had it been quick: only an edit, or a limit (none is set here), ends it
+// early. The clock is synctest's, so the minute costs nothing.
 func TestSlowElaborationLosesNoFindings(t *testing.T) {
 	const uri = "file:///t.sv"
 	for _, tc := range []struct {
@@ -92,5 +93,144 @@ func TestEditDuringElaborationKeepsNothing(t *testing.T) {
 	byFile, g := s.Diagnostics()
 	if got := codesOf(byFile[uri]); g != 2 || !got["unknown-module"] || !got["unused-signal"] {
 		t.Fatalf("the pass after the edit: %v, %d", got, g)
+	}
+}
+
+// limitedService is a Service over slowDesign whose elaboration takes long,
+// ending early only when its context does, as elab.Elaborate does, with the
+// limits of PassLimits and a count of the slow notices and elaborations.
+type limitedService struct {
+	*Service
+	gen        atomic.Uint64
+	took       time.Duration
+	notices    atomic.Int32
+	elaborated atomic.Int32
+}
+
+func newLimitedService(t *testing.T, took time.Duration) *limitedService {
+	const uri = "file:///t.sv"
+	trees := serviceFor(t, uri, slowDesign)
+	l := &limitedService{took: took}
+	l.gen.Store(1)
+	l.Service = New(func() Snapshot {
+		snap := trees.source()
+		snap.Generation = l.gen.Load()
+		return snap
+	})
+	l.SetGeneration(l.gen.Load)
+	l.SetLint(&lint.Config{})
+	l.checker.elaborate = func(ctx context.Context, c *sema.Compilation, o elab.Options) (*elab.Design, []diag.Diagnostic) {
+		l.elaborated.Add(1)
+		select {
+		case <-ctx.Done():
+			return nil, nil
+		case <-time.After(l.took):
+		}
+		return elab.Elaborate(ctx, c, o)
+	}
+	l.SetPassLimits(PassLimits{Notice: 10 * time.Second, Slow: func(time.Duration) { l.notices.Add(1) }, Abandon: 30 * time.Second})
+	return l
+}
+
+// A pass that runs past the limit is given up as an edit would end it: it
+// answers nothing and keeps no design or diagnostics, and the user is told
+// once that it is slow. Asked again over the same workspace it returns at
+// once, without elaborating again. The clock is synctest's.
+func TestPassPastTheLimitIsGivenUp(t *testing.T) {
+	const uri = "file:///t.sv"
+	for _, tc := range []struct {
+		name string
+		run  func(*Service) (map[string][]diag.Diagnostic, uint64)
+	}{
+		{"full", func(s *Service) (map[string][]diag.Diagnostic, uint64) { return s.Diagnostics() }},
+		{"scoped", func(s *Service) (map[string][]diag.Diagnostic, uint64) {
+			return s.DiagnosticsFor(map[string]bool{uri: true})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newLimitedService(t, time.Hour)
+				start := time.Now()
+				if byFile, g := tc.run(s.Service); byFile != nil || g != 0 {
+					t.Fatalf("a pass past the limit answered: %v, %d", byFile, g)
+				}
+				if took := time.Since(start); took != 30*time.Second {
+					t.Errorf("the pass was given up after %v, want 30s", took)
+				}
+				if s.checker.design != nil || s.checker.diagsOK {
+					t.Error("a pass given up kept its design or its diagnostics")
+				}
+				if n := s.notices.Load(); n != 1 {
+					t.Errorf("%d notices that the pass is slow, want 1", n)
+				}
+				if !s.Abandoned(1) || s.Abandoned(2) {
+					t.Errorf("Abandoned(1) %v, Abandoned(2) %v; want true, false", s.Abandoned(1), s.Abandoned(2))
+				}
+				start = time.Now()
+				for range 3 {
+					if byFile, g := tc.run(s.Service); byFile != nil || g != 0 {
+						t.Fatalf("asked again, a pass given up answered: %v, %d", byFile, g)
+					}
+				}
+				if s.Diagnostics(); time.Since(start) != 0 || s.elaborated.Load() != 1 || s.notices.Load() != 1 {
+					t.Errorf("asked again, the pass ran again: %v, %d elaborations, %d notices", time.Since(start), s.elaborated.Load(), s.notices.Load())
+				}
+			})
+		})
+	}
+}
+
+// A pass that finishes inside the limit answers as before, with one notice if
+// it ran past the notice delay and none if it did not.
+func TestPassInsideTheLimitIsUnchanged(t *testing.T) {
+	const uri = "file:///t.sv"
+	for _, tc := range []struct {
+		took    time.Duration
+		notices int32
+	}{{20 * time.Second, 1}, {time.Second, 0}} {
+		synctest.Test(t, func(t *testing.T) {
+			s := newLimitedService(t, tc.took)
+			byFile, g := s.Diagnostics()
+			if got := codesOf(byFile[uri]); g != 1 || !got["unknown-module"] || !got["unused-signal"] {
+				t.Errorf("took %v: %v, %d", tc.took, got, g)
+			}
+			if s.Abandoned(1) {
+				t.Errorf("took %v: given up", tc.took)
+			}
+			if n := s.notices.Load(); n != tc.notices {
+				t.Errorf("took %v: %d notices, want %d", tc.took, n, tc.notices)
+			}
+		})
+	}
+}
+
+// A pass given up runs again once the workspace, the settings or the limits
+// change, and not before.
+func TestPassGivenUpRunsAgainAfterAChange(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*limitedService)
+	}{
+		{"edit", func(s *limitedService) { s.gen.Add(1); s.Edited() }},
+		{"settings", func(s *limitedService) { s.SetLint(&lint.Config{}) }},
+		{"limits", func(s *limitedService) { s.SetPassLimits(PassLimits{Abandon: time.Hour}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newLimitedService(t, 10*time.Minute)
+				if byFile, _ := s.Diagnostics(); byFile != nil || !s.Abandoned(s.gen.Load()) {
+					t.Fatal("the pass was not given up")
+				}
+				tc.change(s)
+				if s.Abandoned(s.gen.Load()) {
+					t.Error("still given up after the change")
+				}
+				s.took = time.Second
+				byFile, _ := s.Diagnostics()
+				if got := codesOf(byFile["file:///t.sv"]); !got["unknown-module"] || s.elaborated.Load() != 2 {
+					t.Errorf("after the change: %v, %d elaborations", got, s.elaborated.Load())
+				}
+			})
+		})
 	}
 }

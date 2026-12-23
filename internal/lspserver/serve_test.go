@@ -12,6 +12,9 @@ import (
 	"github.com/sourcegraph/jsonrpc2"
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
+
+	"github.com/jfetkotto/sigils/internal/semantic"
+	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // scripted is a handler whose hovers block until released, recording what was
@@ -197,6 +200,18 @@ endmodule
 		s.refreshSemantic()
 	})
 	run(func() { s.refreshFull(true) })
+	// The time limit changes, sometimes to one that gives up nearly every
+	// pass, with its notice.
+	limits := 0
+	run(func() {
+		limits++
+		if limits%2 == 0 {
+			s.sem.SetPassLimits(semantic.PassLimits{Notice: time.Microsecond, Slow: s.slowPass, Abandon: 50 * time.Microsecond})
+		} else {
+			s.setPassLimit(workspace.Config{})
+		}
+		s.gaveUp()
+	})
 	// A file on disk is closed and opened again, mostly as it was scanned
 	// (which leaves the index alone) and sometimes with other text.
 	reopenPath := filepath.Join(t.TempDir(), "reopen.sv")
