@@ -2,6 +2,7 @@ package lspserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,8 +66,20 @@ func (w *randomWorkspace) text(name string) string {
 	return out + fmt.Sprintf("`ifdef %s\nmodule %s_with_%s;\nendmodule\n`else\nmodule %s_%d;\nendmodule\n`endif\n// %s\n", m, stem, m, stem, w.n, pad)
 }
 
+// write gives name a new text. On macOS, fsnotify v1.10.1 can close a
+// descriptor twice when a watcher is closed as a file it watches is deleted,
+// and the second close may hit the file being written here: that write is made
+// again, as it is the test's own and says nothing about the server.
 func (w *randomWorkspace) write(name string) {
-	writeFileT(w.t, filepath.Join(w.dir, name), w.text(name))
+	text := []byte(w.text(name))
+	path := filepath.Join(w.dir, name)
+	err := os.WriteFile(path, text, 0o644)
+	for errors.Is(err, syscall.EBADF) {
+		err = os.WriteFile(path, text, 0o644)
+	}
+	if err != nil {
+		w.t.Error(err)
+	}
 }
 
 // change makes one random change, if it may still make any, with odds p.

@@ -466,3 +466,22 @@ func TestHeaderAppears(t *testing.T) {
 	writeFileT(t, filepath.Join(inc, "first.svh"), "`define FIRST\n")
 	waitForModule(t, s, "with_first", true)
 }
+
+// A header is watched from its creation also when its includer has been
+// scanned before the event for it is handled, here by the editor.
+func TestNewHeaderScannedByAnEditFirst(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	leaf, header := filepath.Join(dir, "leaf.sv"), filepath.Join(dir, "new.svh")
+	const text = "`include \"new.svh\"\nmodule leaf;\nendmodule\n"
+	armed, proceed := make(chan struct{}, 8), make(chan struct{})
+	s.watchArmed = func() { armed <- struct{}{}; <-proceed }
+	startReading(t, s, d)
+	waitArmed(t, armed) // and no event is handled until proceed
+	writeFileT(t, header, "module in_header;\nendmodule\n")
+	openText(t, s, pathToURI(leaf), text)
+	waitForModule(t, s, "in_header", true)
+	close(proceed)
+
+	writeFileT(t, header, "module changed_header;\nendmodule\n")
+	waitForModule(t, s, "changed_header", true)
+}

@@ -67,7 +67,8 @@ const defaultWatchDebounce = 500 * time.Millisecond
 // more stays in the index until the workspace is next read, and what a removed
 // file's scan last reported about a header stays until the header or another
 // file that includes it is scanned. On macOS and the BSDs a file that comes and
-// goes within moments may give no event.
+// goes within moments may give no event. The macro timer runs beside this, and
+// what it scans just as a file changes or is dropped may be left out of date.
 func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string, r *reading) bool {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -194,10 +195,14 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 			logicalPath, isSource := sourceByPath[event.Name]
 			if !isSource {
 				if event.Op&fsnotify.Create != 0 {
-					if missers := s.index.MissedBy(pathToURI(event.Name)); len(missers) > 0 {
-						for _, uri := range missers {
-							rescan[uri] = true
-						}
+					// A file may include it already, scanned since it appeared by
+					// an edit or the macro timer, which watch nothing.
+					uri := pathToURI(event.Name)
+					includers := append(s.index.MissedBy(uri), s.index.Dependents(uri)...)
+					for _, uri := range includers {
+						rescan[uri] = true
+					}
+					if len(includers) > 0 {
 						armTimer()
 					}
 				}
