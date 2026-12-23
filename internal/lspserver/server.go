@@ -89,12 +89,13 @@ type Server struct {
 	indexing int
 	// syntaxHeld collects the files whose diagnostics were not shown because
 	// the workspace's include directories and macros were not yet set up
-	// (see holdSyntax), and syntaxOpened the documents opened meanwhile; both
+	// (see holdSyntax), and syntaxOpened the documents opened meanwhile, with
+	// the text each was closed with if it has been (see noteClosed); both
 	// are nil when nothing is held. syntaxHoldAll says every file is held,
 	// not only those in syntaxHeld. scanConfigured says the setup has been
 	// done once. All are guarded by mu.
 	syntaxHeld     map[string]bool
-	syntaxOpened   map[string]bool
+	syntaxOpened   map[string]*string
 	syntaxHoldAll  bool
 	scanConfigured bool
 

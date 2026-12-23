@@ -126,18 +126,22 @@ func (s *Server) holdSyntax() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.scanConfigured && s.syntaxHeld == nil {
-		s.syntaxHeld, s.syntaxOpened, s.syntaxHoldAll = make(map[string]bool), make(map[string]bool), true
+		s.syntaxHeld, s.syntaxOpened, s.syntaxHoldAll = make(map[string]bool), make(map[string]*string), true
 	}
 }
 
 // holdSyntaxOf reports whether uri's diagnostics are held, and if so records
 // it for releaseSyntax. Until configureSyntax every file is held; after it,
-// only the files held already, whose last scan may still lack the
-// configuration until the reading has scanned them and their includers again.
+// the files held already and the documents opened before it, whose last scan
+// may still lack the configuration until the reading or releaseSyntax has
+// scanned them again.
 func (s *Server) holdSyntaxOf(uri string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.syntaxHeld == nil || (!s.syntaxHoldAll && !s.syntaxHeld[uri]) {
+	if s.syntaxHeld == nil {
+		return false
+	}
+	if _, opened := s.syntaxOpened[uri]; !s.syntaxHoldAll && !s.syntaxHeld[uri] && !opened {
 		return false
 	}
 	s.syntaxHeld[uri] = true
@@ -150,7 +154,19 @@ func (s *Server) noteOpened(uri string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.syntaxHoldAll {
-		s.syntaxOpened[uri] = true
+		s.syntaxOpened[uri] = nil
+	}
+}
+
+// noteClosed keeps the last text of a document that noteOpened recorded, for
+// releaseSyntax to scan if the file cannot be read from disk (a new file that
+// was never saved): the index keeps a closed document's last text then, and
+// it has to be the text scanned with the configuration.
+func (s *Server) noteClosed(uri, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, opened := s.syntaxOpened[uri]; opened {
+		s.syntaxOpened[uri] = &text
 	}
 }
 
@@ -165,33 +181,62 @@ func (s *Server) configureSyntax() {
 // releaseSyntax ends the hold once the first reading has scanned every file it
 // found (rescanned), includers before the headers they include. A document
 // opened during the hold that the reading did not scan is scanned again with
-// the configuration: from its buffer if it is still open, from disk if it was
-// closed (whose scan from disk then lacked the configuration too). Every held
-// file then has its diagnostics published. So a file shows the same
-// diagnostics at the end of the reading whenever it was opened or closed.
+// the configuration: from its buffer if it is still open, and if it was
+// closed, from disk (or, for a file not on disk, from the text it was closed
+// with). Every held file the client is shown (see shownAndDesign) then has
+// its diagnostics published.
 func (s *Server) releaseSyntax(rescanned map[string]bool) {
 	s.mu.Lock()
 	held, opened := s.syntaxHeld, s.syntaxOpened
 	s.syntaxHeld, s.syntaxOpened = nil, nil
 	s.syntaxHoldAll, s.scanConfigured = false, true
 	s.mu.Unlock()
-	for uri := range opened {
-		if rescanned[uri] || s.scanOpenBuffer(uri) {
-			continue
-		}
-		path, err := uriToPath(uri)
-		if err != nil {
-			continue
-		}
-		if data, err := os.ReadFile(path); err == nil {
-			s.rescanUnlessCurrent(uri, string(data))
+	for uri, closedText := range opened {
+		if !rescanned[uri] && !s.scanOpenBuffer(uri) {
+			s.rescanClosed(uri, closedText)
 		}
 	}
-	publish := make([]string, 0, len(held))
+	uris := make([]string, 0, len(held))
 	for uri := range held {
-		publish = append(publish, uri)
+		uris = append(uris, uri)
 	}
-	s.publish(publish)
+	shown, _ := s.shownAndDesign(uris)
+	s.publish(shown)
+}
+
+// rescanClosed scans a closed document from disk, or from closedText when it
+// is not on disk, as TextDocumentDidClose does. It runs on the indexing
+// goroutine, so the document may be opened again while it scans; the buffer
+// is then authoritative, and is scanned once more after this scan has been
+// written. Either a didOpen's own scan comes after that write, or the check
+// below sees the document open, so the disk text never replaces the buffer.
+func (s *Server) rescanClosed(uri string, closedText *string) {
+	path, err := uriToPath(uri)
+	if err != nil {
+		return
+	}
+	text := ""
+	if data, err := os.ReadFile(path); err == nil {
+		text = string(data)
+	} else if closedText != nil {
+		text = *closedText
+	} else {
+		return
+	}
+	var touched []string
+	scanned := !s.index.ScanIsCurrent(uri, text)
+	if scanned {
+		touched = s.index.SetFile(uri, text)
+	} else {
+		touched = []string{uri}
+	}
+	if s.scanOpenBuffer(uri) {
+		return
+	}
+	s.publishDiagnostics(touched)
+	if scanned {
+		s.rescanIncluder(uri)
+	}
 }
 
 // forEachParallel calls fn(i) for every i in [0, n), spread across

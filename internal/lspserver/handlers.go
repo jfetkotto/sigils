@@ -226,6 +226,9 @@ func (s *Server) TextDocumentDidChange(_ *glsp.Context, params *protocol.DidChan
 // disk, since the buffer may have held unsaved edits.
 func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
 	uri := params.TextDocument.URI
+	if doc, open := s.docs.Get(document.URI(uri)); open {
+		s.noteClosed(uri, doc.Text)
+	}
 	s.docs.Close(document.URI(uri))
 	s.forgetTokens(uri)
 	s.log.Infof("closed %s", uri)
