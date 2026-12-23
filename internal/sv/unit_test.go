@@ -338,3 +338,42 @@ func TestUnitHeaderDiagnosticsComeFromItsIncluder(t *testing.T) {
 		t.Errorf("items.svh once fixed: %+v", d)
 	}
 }
+
+// A removed file that defined a macro just as an earlier file had does not
+// bring it back when the earlier definition goes.
+func TestUnitRemovedFileLeavesNoMacro(t *testing.T) {
+	w := newUnitWorkspace([]string{"a.sv", "b.sv", "c.sv"}, texts(
+		"x.svh", "`define X 1\n",
+		"a.sv", "`include \"x.svh\"\n",
+		"b.sv", "`include \"x.svh\"\n",
+		"c.sv", "`ifdef X\nmodule with_x;\nendmodule\n`else\nmodule without_x;\nendmodule\n`endif\n",
+	))
+	w.check(t, "c.sv", "with_x")
+	delete(w.texts, "file:///b.sv")
+	w.ix.RemoveFile("file:///b.sv")
+	w.edit("a.sv", "// nothing\n")
+	w.check(t, "c.sv", "without_x")
+}
+
+// Removing the first file of the unit leaves the workspace's own macros to the
+// files after it, also past one that uses nothing the file defined.
+func TestUnitRemovedFirstFileKeepsInitialMacros(t *testing.T) {
+	w := &unitWorkspace{ix: NewIndex(), texts: texts(
+		"a.sv", "`define X\n",
+		"b.sv", "module b;\nendmodule\n",
+		"c.sv", "`ifdef X\n`endif\n`ifdef GIVEN\nmodule given;\nendmodule\n`else\nmodule not_given;\nendmodule\n`endif\n",
+	)}
+	w.ix.SetInitialMacros(map[string]string{"GIVEN": ""})
+	uris := []string{"file:///a.sv", "file:///b.sv", "file:///c.sv"}
+	w.ix.SetUnit(uris, w.read)
+	for _, uri := range uris {
+		w.ix.SetFile(uri, w.texts[uri])
+	}
+	w.check(t, "c.sv", "given")
+	delete(w.texts, "file:///a.sv")
+	w.ix.RemoveFile("file:///a.sv")
+	for _, uri := range w.ix.PropagateMacros(w.read) {
+		w.ix.SetFile(uri, w.texts[uri])
+	}
+	w.check(t, "c.sv", "given")
+}

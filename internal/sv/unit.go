@@ -354,10 +354,22 @@ func (ix *Index) forgetMacrosLocked(uri string) bool {
 		return false
 	}
 	f, ok := ix.unit.state[uri]
-	if !ok || f.end == f.start {
+	if !ok {
 		return false
 	}
-	changed := differences(f.start, f.end, effect{}, f.effect, nil)
+	// Its effect goes even if it changed nothing, having defined a name as it
+	// was defined already: PropagateMacros would define it again from here once
+	// the earlier definition had gone.
+	end, did := f.end, f.effect
 	f.end, f.effect = f.start, effect{}
+	if end == f.start {
+		return false
+	}
+	if f.start == nil {
+		// The first file. What it leaves holds the +define+ macros too, which
+		// the files after it are given nowhere else.
+		f.end, _, _ = preprocessMacros(uri, "", nil, ix.initialMacros, nil)
+	}
+	changed := differences(f.end, end, effect{}, did, nil)
 	return ix.unit.mark(f.index+1, changed)
 }
