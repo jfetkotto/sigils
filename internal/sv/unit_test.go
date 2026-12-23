@@ -377,3 +377,17 @@ func TestUnitRemovedFirstFileKeepsInitialMacros(t *testing.T) {
 	}
 	w.check(t, "c.sv", "given")
 }
+
+// A first file that is missing when the unit is set up and comes to undefine
+// one of the workspace's macros takes it from the files after it.
+func TestUnitFirstFileArrivesLate(t *testing.T) {
+	w := &unitWorkspace{ix: NewIndex(), texts: texts(
+		"b.sv", "`ifdef GIVEN\nmodule given;\nendmodule\n`else\nmodule not_given;\nendmodule\n`endif\n",
+	)}
+	w.ix.SetInitialMacros(map[string]string{"GIVEN": ""})
+	w.ix.SetUnit([]string{"file:///a.sv", "file:///b.sv"}, w.read)
+	w.ix.SetFile("file:///b.sv", w.texts["file:///b.sv"])
+	w.check(t, "b.sv", "given")
+	w.edit("a.sv", "`undef GIVEN\n")
+	w.check(t, "b.sv", "not_given")
+}
