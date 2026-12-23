@@ -131,9 +131,11 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 			indexed.Add(1)
 			return
 		}
+		found.stamps.noteFile(file)
 		data, err := os.ReadFile(file.ResolvedPath)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s: %s", file.ResolvedPath, err)
+			found.stamps.noteFailed(file.LogicalPath)
 			return
 		}
 		s.publishDiagnostics(s.index.SetFile(uri, string(data)))
@@ -331,14 +333,15 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 			s.endIndexing()
 
 			var filelists []string
+			r := &reading{known: prev, missed: func() ([]workspace.SourceFile, bool) {
+				return s.changedSinceRead(ctx, discoverer, found, files)
+			}}
 			if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 				filelists = fp.VisitedFilelists()
+				r.includeDirs = allIncludeDirs(fp.IncludeDirs(), found.files)
 			}
 
-			missed := func() ([]workspace.SourceFile, bool) {
-				return s.changedSinceRead(ctx, discoverer, found, files)
-			}
-			if !s.watchFiles(ctx, files, filelists, missed) {
+			if !s.watchFiles(ctx, files, filelists, r) {
 				return
 			}
 		}
@@ -360,8 +363,16 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 // only part that changes the index.
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
 	files := s.applyDiscovery(ctx, discoverer, found)
-	headers, unread := s.scanIncludeDiscoveredFiles(ctx, files, found.stamps)
-	files = append(files, headers...)
+	// A header may itself include one that no listed file's scan found, if the
+	// files changed meanwhile, so what was found is followed until that is all.
+	var unread []workspace.SourceFile
+	for {
+		headers, failed := s.scanIncludeDiscoveredFiles(ctx, append(files, unread...), found.stamps)
+		files, unread = append(files, headers...), append(unread, failed...)
+		if len(headers) == 0 {
+			break
+		}
+	}
 
 	current := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -440,6 +451,7 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		data, err := os.ReadFile(path)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s (discovered via `include): %s", path, err)
+			stamps.noteFailed(path)
 			failed[i] = path
 			return
 		}

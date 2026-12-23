@@ -1,0 +1,260 @@
+package lspserver
+
+import (
+	"context"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jfetkotto/sigils/internal/sv"
+	"github.com/jfetkotto/sigils/internal/workspace"
+)
+
+// randomWorkspace changes the files of a small workspace at random. Its files
+// are filelists (one nested), listed sources and headers (one in an include
+// directory, one reached only through another).
+type randomWorkspace struct {
+	t   *testing.T
+	dir string
+
+	mu   sync.Mutex
+	rng  *rand.Rand
+	n    int // writes so far; each text is longer than the last, so no two of a file match by size
+	left int // changes still to make at the hooks
+	log  []string
+}
+
+var randomFiles = []string{"top.f", "nested.f", "a.sv", "b.sv", "c.sv", "d.sv", "h1.svh", "inc/h2.svh", "h3.svh"}
+
+// text makes up the contents of name. The sources and headers define and test
+// each other's macros, so an out-of-date scan of any one shows in others.
+func (w *randomWorkspace) text(name string) string {
+	w.n++
+	pick := func(p float64, line string) string {
+		if w.rng.Float64() < p {
+			return line + "\n"
+		}
+		return ""
+	}
+	macro := func() string { return string(rune('P' + w.rng.IntN(3))) }
+	pad := strings.Repeat("x", w.n)
+	stem := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
+	switch {
+	case name == "top.f":
+		return "+incdir+inc\n" + pick(.8, "a.sv") + pick(.8, "b.sv") + pick(.8, "nested.f") + pick(.8, "c.sv") + "# " + pad + "\n"
+	case name == "nested.f":
+		return pick(.3, "+define+Q") + pick(.8, "d.sv") + "# " + pad + "\n"
+	}
+	m := macro()
+	out := ""
+	if name != "h3.svh" {
+		out += pick(.5, "`include \"h3.svh\"")
+	}
+	if filepath.Ext(name) == ".sv" {
+		out += pick(.6, "`include \"h1.svh\"") + pick(.6, "`include \"h2.svh\"")
+	}
+	out += pick(.5, "`define "+macro()) + pick(.2, "`undef "+macro())
+	return out + fmt.Sprintf("`ifdef %s\nmodule %s_with_%s;\nendmodule\n`else\nmodule %s_%d;\nendmodule\n`endif\n// %s\n", m, stem, m, stem, w.n, pad)
+}
+
+func (w *randomWorkspace) write(name string) {
+	writeFileT(w.t, filepath.Join(w.dir, name), w.text(name))
+}
+
+// change makes one random change, if it may still make any, with odds p.
+func (w *randomWorkspace) change(where string, p float64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.left == 0 || w.rng.Float64() >= p {
+		return
+	}
+	w.left--
+	name := randomFiles[w.rng.IntN(len(randomFiles))]
+	path := filepath.Join(w.dir, name)
+	op := "rewrite"
+	_, err := os.Stat(path)
+	_, awayErr := os.Stat(path + ".away")
+	switch {
+	case err == nil && w.rng.IntN(3) == 0:
+		op = "delete"
+		removeT(w.t, path)
+	case err == nil && w.rng.IntN(2) == 0:
+		op = "move away"
+		renameT(w.t, path, path+".away")
+	case err != nil && awayErr == nil && w.rng.IntN(3) > 0:
+		op = "move back"
+		renameT(w.t, path+".away", path)
+	default:
+		w.write(name)
+	}
+	w.log = append(w.log, fmt.Sprintf("%s: %s %s", where, op, name))
+}
+
+// stop allows no more changes and puts back any filelist that is missing: the
+// files of one that stays missing are kept, which a fresh server cannot do.
+func (w *randomWorkspace) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.left = 0
+	for _, name := range []string{"nested.f", "top.f"} {
+		if _, err := os.Stat(filepath.Join(w.dir, name)); err != nil {
+			w.write(name)
+			w.log = append(w.log, "end: restore "+name)
+		}
+	}
+}
+
+// indexed describes what the index of s holds for the workspace's files, and
+// what is wrong with it whatever a fresh server holds. Two things may differ
+// from a fresh server's, as they may after any edit, and are left out:
+//
+//   - A header's declarations are those of the last scan to reach it, its own
+//     or an includer's, which has other macros: they are only checked to be in
+//     the header's text as it is.
+//   - A header that no source includes any more stays until the next reading.
+func (w *randomWorkspace) indexed(s *Server) string {
+	var b strings.Builder
+	trees := map[string]bool{}
+	for _, f := range s.index.Snapshot().Files {
+		trees[f.Path] = true
+	}
+	reached := map[string]bool{}
+	for _, name := range randomFiles {
+		if filepath.Ext(name) == ".sv" {
+			for _, inc := range s.index.IncludesOf(pathToURI(filepath.Join(w.dir, name))) {
+				reached[inc] = true
+			}
+		}
+	}
+	misses := s.index.Misses()
+	for _, name := range randomFiles {
+		path := filepath.Join(w.dir, name)
+		uri := pathToURI(path)
+		header := filepath.Ext(name) == ".svh"
+		if header && !reached[uri] {
+			continue
+		}
+		includes := s.index.IncludesOf(uri)
+		slices.Sort(includes)
+		fmt.Fprintf(&b, "%s: scanned %t, includes", name, trees[uri])
+		for _, inc := range includes {
+			fmt.Fprintf(&b, " %s", filepath.Base(inc))
+		}
+		fmt.Fprintf(&b, ", misses %d", len(misses[uri]))
+		text, _ := os.ReadFile(path)
+		for _, d := range s.index.FileDeclarations(uri) {
+			if !header {
+				fmt.Fprintf(&b, ", declares %s", d.Name)
+			} else if !strings.Contains(string(text), "module "+d.Name+";") {
+				fmt.Fprintf(&b, ", declares %s, which is not in it", d.Name)
+			}
+		}
+		for _, d := range s.index.Diagnostics(uri) {
+			fmt.Fprintf(&b, ", error at %d: %s", d.Line, d.Message)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// texts is the workspace's files as they are, for a failure's message.
+func (w *randomWorkspace) texts() string {
+	var b strings.Builder
+	for _, name := range randomFiles {
+		if text, err := os.ReadFile(filepath.Join(w.dir, name)); err == nil {
+			fmt.Fprintf(&b, "=== %s\n%s", name, text)
+		}
+	}
+	return b.String()
+}
+
+// everyWatchDiscoverer calls discovered after each discovery and beforeWatch
+// before each watch.
+type everyWatchDiscoverer struct {
+	*workspace.FilelistDiscoverer
+	discovered, beforeWatch func()
+}
+
+func (d *everyWatchDiscoverer) Files(ctx context.Context, root workspace.Root) ([]workspace.SourceFile, error) {
+	files, err := d.FilelistDiscoverer.Files(ctx, root)
+	d.discovered()
+	return files, err
+}
+
+func (d *everyWatchDiscoverer) VisitedFilelists() []string {
+	d.beforeWatch()
+	return d.FilelistDiscoverer.VisitedFilelists()
+}
+
+// Whatever is deleted, rewritten, or moved away and back while the workspace
+// is read, and wherever in the reading, the index ends as a fresh server's
+// would. The changes come at fixed points (after discovery, after a scan and
+// before it is written, before and after the watch starts), from a seed for
+// each sequence. SIGILS_SEQUENCES asks for more sequences than CI runs, and
+// SIGILS_FIRST_SEQUENCE for one that failed to be run again.
+func TestRandomChangesDuringReading(t *testing.T) {
+	sequences := 100
+	if n, err := strconv.Atoi(os.Getenv("SIGILS_SEQUENCES")); err == nil {
+		sequences = n
+	}
+	oneWorker(t)
+	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	first, _ := strconv.Atoi(os.Getenv("SIGILS_FIRST_SEQUENCE"))
+	for seed := first; seed < first+sequences; seed++ {
+		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), rng: rand.New(rand.NewPCG(81, uint64(seed)))}
+		if err := os.Mkdir(filepath.Join(w.dir, "inc"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range randomFiles {
+			if w.rng.IntN(8) > 0 {
+				w.write(name)
+			} else {
+				w.log = append(w.log, "start: without "+name)
+			}
+		}
+		w.left = 1 + w.rng.IntN(10)
+
+		hook := func(uri string) { w.change("scan of "+filepath.Base(uri), .4) }
+		sv.AfterScanHook.Store(&hook)
+		cfg := workspace.Config{Filelists: []string{"top.f"}}
+		d := &everyWatchDiscoverer{
+			FilelistDiscoverer: workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil),
+			discovered:         func() { w.change("discovered", .4) },
+			beforeWatch:        func() { w.change("before the watch", .6) },
+		}
+		s := newTestServer()
+		s.watchDebounce, s.macroDebounce = time.Millisecond, time.Millisecond
+		armed := make(chan struct{}, 1)
+		s.watchArmed = func() {
+			w.change("watching", .4)
+			select {
+			case armed <- struct{}{}:
+			default:
+			}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		s.indexAndWatch(ctx, d)
+		<-armed
+		w.stop()
+
+		fresh := newTestServer()
+		fresh.rebuildIndex(ctx, workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil), nil)
+		want := w.indexed(fresh)
+		deadline := time.Now().Add(10 * time.Second)
+		for got := w.indexed(s); got != want; got = w.indexed(s) {
+			if time.Now().After(deadline) {
+				t.Errorf("sequence %d:\n%s\nindex:\n%s\na fresh server's:\n%s\nfiles:\n%s", seed, strings.Join(w.log, "\n"), got, want, w.texts())
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		cancel()
+	}
+}

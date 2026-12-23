@@ -125,11 +125,23 @@ Diagnostics:
 
 Reading and watching the workspace:
 
+Once the watch has caught up, the index should match what a fresh server would
+build from the same files, whatever was deleted, rewritten or moved during the
+reading. `TestRandomChangesDuringReading` compares the two; the known exceptions
+are listed there and at `watchFiles`. It rests on these rules:
+
 - Files are read before they are watched, so one changed in between gives no
-  event. Each reading stamps a file before first reading it (`readStamps`), and
-  `watchFiles` compares the stamps once the watch is in place. Anything new
-  that is read and watched has to be stamped too, and a file that has gone by
-  the time it is read is still compared and watched.
+  event. A reading stamps each file before first reading it and notes each read
+  that fails (`readStamps`), and `watchFiles` compares the files with that once
+  the watch is in place. Anything new that is read and watched needs both.
+- A filelist, or a source file one names, that is not there is recorded and
+  watched like the rest, and the workspace is read again when it appears. While
+  a filelist is missing its last text stands in for it, so its files stay; they
+  go when no filelist names it any more.
+- An `include` that does not resolve is remembered (`sv.Index.Misses`), and
+  its file is scanned again when a file it may mean appears (`headerWatch`).
+- Whatever starts being watched later is watched first and read after.
+- Something that stays missing is looked for once, and must never look changed.
 
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see

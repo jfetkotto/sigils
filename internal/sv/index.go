@@ -228,6 +228,11 @@ type Index struct {
 	// dependency slice.
 	dependedOnBy map[string]map[string]bool
 
+	// misses[uri] holds the includes uri's last scan could not resolve, and
+	// missedBy is the inverse, by missKey of the name (see MissedBy).
+	misses   map[string][]IncludeMiss
+	missedBy map[string]map[string]bool
+
 	// errByURI[uri] holds every preprocessing/parsing Diagnostic from
 	// uri's last scan -- see Diagnostics.
 	errByURI map[string][]Diagnostic
@@ -336,6 +341,8 @@ func NewIndex() *Index {
 		occByName:      make(map[string]map[string][]occurrence),
 		occNamesByURI:  make(map[string][]string),
 		dependsOn:      make(map[string][]string),
+		misses:         make(map[string][]IncludeMiss),
+		missedBy:       make(map[string]map[string]bool),
 		dependedOnBy:   make(map[string]map[string]bool),
 		errByURI:       make(map[string][]Diagnostic),
 		importsByURI:   make(map[string][]importDecl),
@@ -760,6 +767,7 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 		deps = resolver.Resolved()
 	}
 	ix.recordDependenciesLocked(uri, deps)
+	ix.recordMissesLocked(uri, last.includes)
 	ix.syncNamesLocked()
 
 	return touchedURIs, true
@@ -973,6 +981,7 @@ func (ix *Index) removeLocked(uri string) []string {
 	ix.removeOccurrencesLocked(uri)
 	ix.recordMemberLinksLocked(uri, nil)
 	ix.recordDependenciesLocked(uri, nil)
+	ix.recordMissesLocked(uri, nil)
 	return cleared
 }
 

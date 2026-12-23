@@ -53,6 +53,7 @@ func unwatchedWorkspace(t *testing.T) (*Server, string, *unwatchedDiscoverer) {
 	writeFileT(t, filepath.Join(dir, "extra.sv"), "module extra;\nendmodule\n")
 	s := newTestServer()
 	s.watchDebounce = time.Millisecond
+	s.macroDebounce = time.Millisecond
 	d := &unwatchedDiscoverer{
 		FilelistDiscoverer: workspace.NewFilelistDiscoverer(workspace.Root{Path: dir}, workspace.Config{Filelists: []string{"top.f"}}, func(msg string) { t.Log(msg) }),
 		beforeWatch:        func() {},
@@ -89,11 +90,28 @@ func removeT(t *testing.T, path string) {
 	}
 }
 
+func renameT(t *testing.T, from, to string) {
+	t.Helper()
+	if err := os.Rename(from, to); err != nil {
+		t.Error(err)
+	}
+}
+
 func startReading(t *testing.T, s *Server, d *unwatchedDiscoverer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	s.indexAndWatch(ctx, d)
+}
+
+// waitArmed waits for watchFiles to have registered its directories once more.
+func waitArmed(t *testing.T, armed <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-armed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the workspace was not watched again")
+	}
 }
 
 func waitForModule(t *testing.T, s *Server, name string, want bool) {
@@ -210,7 +228,6 @@ func TestHeaderDeletedAndRewrittenDuringReading(t *testing.T) {
 func unwatchedMacros(t *testing.T) (*Server, string, *unwatchedDiscoverer) {
 	t.Helper()
 	s, dir, d := unwatchedWorkspace(t)
-	s.macroDebounce = time.Millisecond
 	writeFileT(t, filepath.Join(dir, "top.f"), "first.sv\nmac.sv\nuser.sv\n")
 	writeFileT(t, filepath.Join(dir, "first.sv"), "module first;\nendmodule\n")
 	writeFileT(t, filepath.Join(dir, "mac.sv"), "`define OLD\nmodule mac;\nendmodule\n")
@@ -250,10 +267,10 @@ func TestListedFileDeletedDuringLaterReading(t *testing.T) {
 			armed := make(chan struct{}, 8)
 			s.watchArmed = func() { armed <- struct{}{} }
 			startReading(t, s, d)
-			<-armed
+			waitArmed(t, armed)
 			waitForModule(t, s, "mac", true)
 			writeFileT(t, filepath.Join(dir, "top.f"), "first.sv\nmac.sv\nuser.sv\nextra.sv\n")
-			<-armed
+			waitArmed(t, armed)
 			waitForModule(t, s, "mac", false)
 			waitForModule(t, s, "without_old", true)
 		})
@@ -300,4 +317,152 @@ func TestMissingFilesAreHandledOnce(t *testing.T) {
 	if changed, filelist := s.changedSinceRead(ctx, d.FilelistDiscoverer, found, files); len(changed) > 0 || filelist {
 		t.Errorf("the next reading reported %v changed, filelist changed = %t", changed, filelist)
 	}
+}
+
+// A filelist that is missing takes none of its files out of the index, and is
+// read again when it returns, whether it went before it was watched or after.
+func TestFilelistGoneThenBack(t *testing.T) {
+	for _, watched := range []bool{false, true} {
+		t.Run(map[bool]string{false: "gone before the watch", true: "gone after the watch"}[watched], func(t *testing.T) {
+			s, dir, d := unwatchedWorkspace(t)
+			top, nested := filepath.Join(dir, "top.f"), filepath.Join(dir, "nested.f")
+			writeFileT(t, top, "top.sv\nnested.f\n")
+			writeFileT(t, nested, "leaf.sv\n")
+			gone := func() { removeT(t, top); removeT(t, nested) }
+			armed := make(chan struct{}, 8)
+			s.watchArmed = func() { armed <- struct{}{} }
+			if !watched {
+				d.beforeWatch = gone
+			}
+			startReading(t, s, d)
+			waitArmed(t, armed)
+			if watched {
+				gone()
+			}
+			waitArmed(t, armed) // read again without them
+			for _, name := range []string{"top", "leaf"} {
+				if _, ok := s.index.Lookup(name); !ok {
+					t.Errorf("module %s left the index while its filelist was missing", name)
+				}
+			}
+			writeFileT(t, nested, "leaf.sv\nextra.sv\n")
+			writeFileT(t, top, "nested.f\n")
+			waitForModule(t, s, "extra", true)
+			waitForModule(t, s, "top", false)
+			waitForModule(t, s, "leaf", true)
+		})
+	}
+}
+
+// A nested filelist that is missing keeps its files only while another still
+// names it.
+func TestFilelistNoLongerNamedDropsItsFiles(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	top, nested := filepath.Join(dir, "top.f"), filepath.Join(dir, "nested.f")
+	writeFileT(t, top, "top.sv\nnested.f\n")
+	writeFileT(t, nested, "leaf.sv\n")
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	removeT(t, nested)
+	waitArmed(t, armed)
+	waitForModule(t, s, "leaf", true)
+	writeFileT(t, top, "top.sv\n")
+	waitForModule(t, s, "leaf", false)
+}
+
+// A filelist, or a source file one names, that is missing from the start is
+// read when it is first written.
+func TestListedFileAppears(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	top, late := filepath.Join(dir, "top.f"), filepath.Join(dir, "late.sv")
+	removeT(t, top)
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	writeFileT(t, top, "late.sv\n")
+	waitArmed(t, armed)
+	writeFileT(t, late, "module late;\nendmodule\n")
+	waitForModule(t, s, "late", true)
+}
+
+// The macros of the design's files are read first, headers included, so a
+// header can be read for those and be gone when its includer is scanned. The
+// include then resolves to nothing, and must again once the header is back.
+func TestHeaderGoneWhenItsIncluderIsScanned(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		for _, moved := range []bool{false, true} {
+			t.Run(map[bool]string{false: "back before the watch", true: "back after the watch"}[late]+map[bool]string{false: ", rewritten", true: ", moved"}[moved], func(t *testing.T) {
+				oneWorker(t)
+				s, dir, d := unwatchedWorkspace(t)
+				writeFileT(t, filepath.Join(dir, "top.f"), "leaf.sv\ntop.sv\n")
+				const text = "`define OLD\nmodule in_header;\nendmodule\n"
+				defs := filepath.Join(dir, "defs.svh")
+				writeFileT(t, defs, text)
+				back := func() { writeFileT(t, defs, text+"// back\n") }
+				if moved {
+					back = func() { renameT(t, defs+".away", defs) }
+				}
+				afterScanOf(t, filepath.Join(dir, "leaf.sv"), func() { renameT(t, defs, defs+".away") })
+				armed := make(chan struct{}, 8)
+				s.watchArmed = func() { armed <- struct{}{} }
+				if !late {
+					d.beforeWatch = back
+				}
+				startReading(t, s, d)
+				waitArmed(t, armed)
+				if late {
+					waitForModule(t, s, "from_new", true)
+					back()
+				}
+				waitForModule(t, s, "from_old", true)
+				waitForModule(t, s, "in_header", true)
+
+				// It is watched from then on, though the reading never found it.
+				writeFileT(t, defs, "// nothing\n")
+				waitForModule(t, s, "from_new", true)
+			})
+		}
+	}
+}
+
+// A file moved away for its scan and back has the stamp it had, and is not in
+// the index.
+func TestListedFileMovedAwayAndBack(t *testing.T) {
+	oneWorker(t)
+	s, dir, d := unwatchedWorkspace(t)
+	leaf := filepath.Join(dir, "leaf.sv")
+	afterScanOf(t, filepath.Join(dir, "top.sv"), func() { renameT(t, leaf, leaf+".away") })
+	d.beforeWatch = func() { renameT(t, leaf+".away", leaf) }
+	startReading(t, s, d)
+	waitForModule(t, s, "leaf", true)
+}
+
+// With no reading under way: a header's includers are scanned again when it
+// returns after its deletion was handled, and when it is first written, also
+// in an include directory that had nothing else to watch.
+func TestHeaderAppears(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	inc := filepath.Join(dir, "inc")
+	if err := os.Mkdir(inc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFileT(t, filepath.Join(dir, "top.f"), "+incdir+inc\ntop.sv\nleaf.sv\n")
+	writeFileT(t, filepath.Join(dir, "leaf.sv"), "`include \"first.svh\"\nmodule leaf;\nendmodule\n`ifdef FIRST\nmodule with_first;\nendmodule\n`endif\n")
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	waitForModule(t, s, "from_old", true)
+
+	defs := filepath.Join(dir, "defs.svh")
+	removeT(t, defs)
+	waitForModule(t, s, "from_new", true)
+	writeFileT(t, defs, "`define OLD\n// back\n")
+	waitForModule(t, s, "from_old", true)
+
+	writeFileT(t, filepath.Join(inc, "first.svh"), "`define FIRST\n")
+	waitForModule(t, s, "with_first", true)
 }
