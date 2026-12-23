@@ -170,6 +170,7 @@ endmodule
 		s.holdSyntax()
 		s.beginIndexing()
 		s.publishDiagnostics(s.index.SetFile("file:///other.sv", fmt.Sprintf("module other; // %d\nendmodule\n", reads)))
+		s.configureSyntax()
 		s.releaseSyntax(nil)
 		s.endIndexing()
 	})

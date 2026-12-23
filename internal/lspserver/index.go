@@ -32,7 +32,6 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	roots, err := discoverer.Roots(ctx)
 	if err != nil {
 		s.log.Warningf("indexing: could not list workspace roots: %s", err)
-		s.releaseSyntax(nil)
 		return nil
 	}
 
@@ -75,13 +74,8 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	// before they are scanned.
 	s.shareMacros(discoverer, all)
 
-	// The scan below reads every discovered file again; whatever else was
-	// opened before now is scanned again by releaseSyntax.
-	discovered := make(map[string]bool, len(all))
-	for _, file := range all {
-		discovered[pathToURI(file.LogicalPath)] = true
-	}
-	s.releaseSyntax(discovered)
+	// Scans from here on have the configuration; see holdSyntax.
+	s.configureSyntax()
 
 	// Reading and scanning are then per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
@@ -132,41 +126,70 @@ func (s *Server) holdSyntax() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.scanConfigured && s.syntaxHeld == nil {
-		s.syntaxHeld = make(map[string]bool)
+		s.syntaxHeld, s.syntaxOpened, s.syntaxHoldAll = make(map[string]bool), make(map[string]bool), true
 	}
 }
 
 // holdSyntaxOf reports whether uri's diagnostics are held, and if so records
-// it for releaseSyntax.
+// it for releaseSyntax. Until configureSyntax every file is held; after it,
+// only the files held already, whose last scan may still lack the
+// configuration until the reading has scanned them and their includers again.
 func (s *Server) holdSyntaxOf(uri string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.syntaxHeld == nil {
+	if s.syntaxHeld == nil || (!s.syntaxHoldAll && !s.syntaxHeld[uri]) {
 		return false
 	}
 	s.syntaxHeld[uri] = true
 	return true
 }
 
-// releaseSyntax ends the hold once the include directories and macros are in
-// place. Every held file the caller does not scan again itself (rescanned) is
-// brought up to date here: an open document is scanned again, since its last
-// scan lacked the configuration, and any other file has its diagnostics
-// published. Without this an open file that the workspace does not name would
-// keep the errors of that first scan until it is next edited.
+// noteOpened records a document opened while every file is held, so that
+// releaseSyntax can scan it again if the reading does not.
+func (s *Server) noteOpened(uri string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syntaxHoldAll {
+		s.syntaxOpened[uri] = true
+	}
+}
+
+// configureSyntax marks the include directories and macros as set up: a scan
+// from now on has them, so its diagnostics need not be held.
+func (s *Server) configureSyntax() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syntaxHoldAll, s.scanConfigured = false, true
+}
+
+// releaseSyntax ends the hold once the first reading has scanned every file it
+// found (rescanned), includers before the headers they include. A document
+// opened during the hold that the reading did not scan is scanned again with
+// the configuration: from its buffer if it is still open, from disk if it was
+// closed (whose scan from disk then lacked the configuration too). Every held
+// file then has its diagnostics published. So a file shows the same
+// diagnostics at the end of the reading whenever it was opened or closed.
 func (s *Server) releaseSyntax(rescanned map[string]bool) {
 	s.mu.Lock()
-	held := s.syntaxHeld
-	s.syntaxHeld, s.scanConfigured = nil, true
+	held, opened := s.syntaxHeld, s.syntaxOpened
+	s.syntaxHeld, s.syntaxOpened = nil, nil
+	s.syntaxHoldAll, s.scanConfigured = false, true
 	s.mu.Unlock()
-	var publish []string
-	for uri := range held {
-		if rescanned[uri] {
+	for uri := range opened {
+		if rescanned[uri] || s.scanOpenBuffer(uri) {
 			continue
 		}
-		if !s.scanOpenBuffer(uri) {
-			publish = append(publish, uri)
+		path, err := uriToPath(uri)
+		if err != nil {
+			continue
 		}
+		if data, err := os.ReadFile(path); err == nil {
+			s.rescanUnlessCurrent(uri, string(data))
+		}
+	}
+	publish := make([]string, 0, len(held))
+	for uri := range held {
+		publish = append(publish, uri)
 	}
 	s.publish(publish)
 }
@@ -251,6 +274,7 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 		current[pathToURI(f.LogicalPath)] = true
 	}
 	s.removeStaleFiles(prev, current)
+	s.releaseSyntax(current)
 	return files, current
 }
 

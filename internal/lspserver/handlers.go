@@ -184,6 +184,7 @@ func (s *Server) TextDocumentDidOpen(_ *glsp.Context, params *protocol.DidOpenTe
 	// completion work in that buffer; the workspace index takes only real
 	// files -- see isFileURI.
 	if isFileURI(doc.URI) {
+		s.noteOpened(doc.URI)
 		s.rescanUnlessCurrent(doc.URI, doc.Text)
 	}
 	s.log.Infof("opened %s", doc.URI)

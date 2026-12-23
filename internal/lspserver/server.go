@@ -87,11 +87,15 @@ type Server struct {
 	// beginIndexing); guarded by mu. No semantic pass starts while it is not
 	// zero.
 	indexing int
-	// syntaxHeld collects the files whose syntax errors were not shown
-	// because the workspace's include directories and macros were not yet
-	// set up (see holdSyntax); nil when nothing is held. scanConfigured says
-	// they have been set up once. Both are guarded by mu.
+	// syntaxHeld collects the files whose diagnostics were not shown because
+	// the workspace's include directories and macros were not yet set up
+	// (see holdSyntax), and syntaxOpened the documents opened meanwhile; both
+	// are nil when nothing is held. syntaxHoldAll says every file is held,
+	// not only those in syntaxHeld. scanConfigured says the setup has been
+	// done once. All are guarded by mu.
 	syntaxHeld     map[string]bool
+	syntaxOpened   map[string]bool
+	syntaxHoldAll  bool
 	scanConfigured bool
 
 	// tokMu guards tokens, the lexed form of each open document -- see

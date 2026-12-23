@@ -1,7 +1,10 @@
 package lspserver
 
 import (
+	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/tliron/glsp"
 	protocol "github.com/tliron/glsp/protocol_3_16"
@@ -152,13 +155,26 @@ func TestPublishDiagnosticsNoOpBeforeNotifyIsSet(t *testing.T) {
 	s.publishDiagnostics([]string{"file:///a.sv"})
 }
 
+// Initialize keeps the context's Notify for publishing. Its first reading of
+// the workspace holds syntax errors until it has set up the include
+// directories, so the notification is waited for: it comes once that reading
+// has ended, from the indexing goroutine.
 func TestInitializeCapturesNotifyFromRealContext(t *testing.T) {
 	s := newTestServer()
-	var notified []struct {
-		method string
-		params any
-	}
-	glspCtx := &glsp.Context{Notify: capturingNotify(&notified)}
+	methods := make(chan string, 16)
+	var mu sync.Mutex
+	var uris []string
+	glspCtx := &glsp.Context{Notify: func(method string, params any) {
+		if p, ok := params.(protocol.PublishDiagnosticsParams); ok {
+			mu.Lock()
+			uris = append(uris, p.URI)
+			mu.Unlock()
+		}
+		select {
+		case methods <- method:
+		default:
+		}
+	}}
 
 	t.Cleanup(func() { _ = s.Shutdown(nil) }) // stop the background indexer and watcher
 	if _, err := s.Initialize(glspCtx, &protocol.InitializeParams{}); err != nil {
@@ -168,8 +184,15 @@ func TestInitializeCapturesNotifyFromRealContext(t *testing.T) {
 	s.index.SetFile("file:///a.sv", "42;\nmodule top; endmodule\n")
 	s.publishDiagnostics([]string{"file:///a.sv"})
 
-	if len(notified) != 1 || notified[0].method != "textDocument/publishDiagnostics" {
-		t.Fatalf("expected Initialize to wire a working notify func, got %+v", notified)
+	select {
+	case method := <-methods:
+		mu.Lock()
+		defer mu.Unlock()
+		if method != "textDocument/publishDiagnostics" || !slices.Equal(uris, []string{"file:///a.sv"}) {
+			t.Fatalf("expected Initialize to wire a working notify func, got %s for %v", method, uris)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected Initialize to wire a working notify func, got nothing")
 	}
 }
 
