@@ -563,7 +563,28 @@ func (ix *Index) IsReference(uri string) bool {
 // SetFile call, if one happens (see internal/lspserver's watch/rebuild
 // logic, which ensures one eventually does for every file discovered this
 // way).
+//
+// A scan reads the include resolver, macros and file scopes before it runs.
+// If any of them changes while it runs (the workspace's first reading sets
+// them up while a document is being opened), its result is not written: the
+// file is scanned again under the new settings, so a scan without them never
+// replaces one with them.
 func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
+	for {
+		if touched, ok := ix.setFileOnce(uri, text); ok {
+			return touched
+		}
+	}
+}
+
+// AfterScanHook, when set, is called by SetFile after it has scanned uri and
+// before it writes the result. It exists for tests, which use it to order a
+// scan against other events; production code leaves it nil.
+var AfterScanHook atomic.Pointer[func(uri string)]
+
+// setFileOnce is one attempt of SetFile. It reports false, having written
+// nothing, if the settings changed while it scanned.
+func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, written bool) {
 	ix.mu.RLock()
 	factory := ix.resolverFactory
 	macros := ix.initialMacros
@@ -636,6 +657,9 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	if resolver != nil {
 		includes = resolver.Resolved()
 	}
+	if hook := AfterScanHook.Load(); hook != nil {
+		(*hook)(uri)
+	}
 	stale := false
 	var onStale func()
 	defer func() { // after the lock is released
@@ -645,6 +669,9 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
+	if ix.settings != settings {
+		return nil, false
+	}
 	onStale = ix.onStale
 	if !scoped {
 		stale = ix.leaveLocked(uri, res.macros, res.did, includes)
@@ -735,7 +762,7 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	ix.recordDependenciesLocked(uri, deps)
 	ix.syncNamesLocked()
 
-	return touchedURIs
+	return touchedURIs, true
 }
 
 // recordDependenciesLocked replaces uri's dependency set with deps (the

@@ -70,6 +70,9 @@ func (s *Server) publish(uris []string) {
 		return
 	}
 	for _, uri := range uris {
+		if s.holdSyntaxOf(uri) {
+			continue
+		}
 		syntax := s.index.Diagnostics(uri)
 		if !isFileURI(uri) {
 			if len(syntax) > 0 {

@@ -74,6 +74,9 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	// before they are scanned.
 	s.shareMacros(discoverer, all)
 
+	// Scans from here on have the configuration; see holdSyntax.
+	s.configureSyntax()
+
 	// Reading and scanning are then per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
 	// noticeably slow. On cancellation the returned file list can exceed
@@ -111,6 +114,129 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		s.log.Infof("indexed %d source file(s)", indexed.Load())
 	}
 	return all
+}
+
+// holdSyntax holds back the syntax errors of every file until the first
+// reading of the workspace has set up its include directories and macros. A
+// file opened before then is parsed without them, so an `include it names
+// cannot be found and what that header defines is missing: errors that the
+// file would not show had it been opened a moment later. Later readings change
+// a configuration that is already in place, and hold nothing.
+func (s *Server) holdSyntax() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.scanConfigured && s.syntaxHeld == nil {
+		s.syntaxHeld, s.syntaxOpened, s.syntaxHoldAll = make(map[string]bool), make(map[string]*string), true
+	}
+}
+
+// holdSyntaxOf reports whether uri's diagnostics are held, and if so records
+// it for releaseSyntax. Until configureSyntax every file is held; after it,
+// the files held already and the documents opened before it, whose last scan
+// may still lack the configuration until the reading or releaseSyntax has
+// scanned them again.
+func (s *Server) holdSyntaxOf(uri string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syntaxHeld == nil {
+		return false
+	}
+	if _, opened := s.syntaxOpened[uri]; !s.syntaxHoldAll && !s.syntaxHeld[uri] && !opened {
+		return false
+	}
+	s.syntaxHeld[uri] = true
+	return true
+}
+
+// noteOpened records a document opened while every file is held, so that
+// releaseSyntax can scan it again if the reading does not.
+func (s *Server) noteOpened(uri string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syntaxHoldAll {
+		s.syntaxOpened[uri] = nil
+	}
+}
+
+// noteClosed keeps the last text of a document that noteOpened recorded, for
+// releaseSyntax to scan if the file cannot be read from disk (a new file that
+// was never saved): the index keeps a closed document's last text then, and
+// it has to be the text scanned with the configuration.
+func (s *Server) noteClosed(uri, text string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, opened := s.syntaxOpened[uri]; opened {
+		s.syntaxOpened[uri] = &text
+	}
+}
+
+// configureSyntax marks the include directories and macros as set up: a scan
+// from now on has them, so its diagnostics need not be held.
+func (s *Server) configureSyntax() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.syntaxHoldAll, s.scanConfigured = false, true
+}
+
+// releaseSyntax ends the hold once the first reading has scanned every file it
+// found (rescanned), includers before the headers they include. A document
+// opened during the hold that the reading did not scan is scanned again with
+// the configuration: from its buffer if it is still open, and if it was
+// closed, from disk (or, for a file not on disk, from the text it was closed
+// with). Every held file the client is shown (see shownAndDesign) then has
+// its diagnostics published.
+func (s *Server) releaseSyntax(rescanned map[string]bool) {
+	s.mu.Lock()
+	held, opened := s.syntaxHeld, s.syntaxOpened
+	s.syntaxHeld, s.syntaxOpened = nil, nil
+	s.syntaxHoldAll, s.scanConfigured = false, true
+	s.mu.Unlock()
+	for uri, closedText := range opened {
+		if !rescanned[uri] && !s.scanOpenBuffer(uri) {
+			s.rescanClosed(uri, closedText)
+		}
+	}
+	uris := make([]string, 0, len(held))
+	for uri := range held {
+		uris = append(uris, uri)
+	}
+	shown, _ := s.shownAndDesign(uris)
+	s.publish(shown)
+}
+
+// rescanClosed scans a closed document from disk, or from closedText when it
+// is not on disk, as TextDocumentDidClose does. It runs on the indexing
+// goroutine, so the document may be opened again while it scans; the buffer
+// is then authoritative, and is scanned once more after this scan has been
+// written. Either a didOpen's own scan comes after that write, or the check
+// below sees the document open, so the disk text never replaces the buffer.
+func (s *Server) rescanClosed(uri string, closedText *string) {
+	path, err := uriToPath(uri)
+	if err != nil {
+		return
+	}
+	text := ""
+	if data, err := os.ReadFile(path); err == nil {
+		text = string(data)
+	} else if closedText != nil {
+		text = *closedText
+	} else {
+		return
+	}
+	var touched []string
+	scanned := !s.index.ScanIsCurrent(uri, text)
+	if scanned {
+		touched = s.index.SetFile(uri, text)
+	} else {
+		touched = []string{uri}
+	}
+	if s.scanOpenBuffer(uri) {
+		return
+	}
+	s.publishDiagnostics(touched)
+	if scanned {
+		s.rescanIncluder(uri)
+	}
 }
 
 // forEachParallel calls fn(i) for every i in [0, n), spread across
@@ -155,6 +281,7 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // first is begun before indexAndWatch returns, so the caller has closed the
 // gate before it handles another message.
 func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
+	s.holdSyntax()
 	s.beginIndexing()
 	go func() {
 		var prev map[string]bool
@@ -192,6 +319,7 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 		current[pathToURI(f.LogicalPath)] = true
 	}
 	s.removeStaleFiles(prev, current)
+	s.releaseSyntax(current)
 	return files, current
 }
 

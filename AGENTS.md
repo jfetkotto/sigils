@@ -103,6 +103,15 @@ Diagnostics:
   `endIndexing`): over a partly read index it reports modules and names as
   missing that are only not read yet. What changed meanwhile is kept, and
   `endIndexing` schedules the pass.
+- During the first reading, no diagnostics are shown for a file published
+  before the workspace's include directories and macros were set up, nor for
+  a document opened by then (`holdSyntax` to `releaseSyntax`): a file parsed
+  without them reports errors it does not have. When that reading has scanned
+  everything it found, a document opened meanwhile that it did not scan is
+  scanned again (from its buffer, or if closed from disk, or from its last
+  text when not on disk), and every held file the client is shown is
+  published. `sv.Index.SetFile` does not write a scan whose settings changed
+  while it ran; it scans again.
 - A pass has no wall-clock limit, since one would make what a file shows
   depend on how fast it ran. Only an edit ends it early; svparse's own limits
   (instances, depth, generate iterations) bound a runaway design.
