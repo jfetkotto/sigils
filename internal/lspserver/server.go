@@ -83,6 +83,11 @@ type Server struct {
 	semFullTimer   *time.Timer
 	semFullDelay   time.Duration
 	semScopedAfter time.Duration
+	// semGaveUpGen is the generation whose pass was last given up for running
+	// past the time limit and said so (see gaveUp), and semGaveUpShown says
+	// that has happened; both guarded by mu.
+	semGaveUpGen   uint64
+	semGaveUpShown bool
 	// indexing counts the readings of the workspace now running (see
 	// beginIndexing); guarded by mu. No semantic pass starts while it is not
 	// zero.
@@ -152,6 +157,7 @@ func NewServer(log commonlog.Logger) *Server {
 		includerDebounce: defaultIncluderDebounce,
 	}
 	index.OnStaleMacros(s.scheduleMacros)
+	s.setPassLimit(workspace.Config{})
 	return s
 }
 

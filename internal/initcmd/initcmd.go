@@ -29,6 +29,7 @@ type file struct {
 	CarryMacros         bool     `yaml:"carryMacros"`
 	SemanticDiagnostics bool     `yaml:"semanticDiagnostics"`
 	CheckAssignments    bool     `yaml:"checkAssignments"`
+	SemanticTimeLimit   string   `yaml:"semanticTimeLimit"`
 	SemanticTokens      bool     `yaml:"semanticTokens"`
 	SemanticNavigation  bool     `yaml:"semanticNavigation"`
 	Lint                lintPart `yaml:"lint"`
@@ -127,6 +128,7 @@ func Render(filelists []string) ([]byte, error) {
 		CarryMacros:         true,
 		SemanticDiagnostics: true,
 		CheckAssignments:    false,
+		SemanticTimeLimit:   workspace.DefaultSemanticTimeLimit,
 		SemanticTokens:      true,
 		SemanticNavigation:  false,
 		Lint:                lintPart{Enabled: true, Rules: rules, Ignore: []string{}},

@@ -50,6 +50,9 @@ func TestInitWritesAConfigTheServerAccepts(t *testing.T) {
 	if !cfg.SemanticDiagnosticsEnabled() || !cfg.SemanticTokensEnabled() || cfg.SemanticNavigationEnabled() || !cfg.LintEnabled() {
 		t.Errorf("defaults: %+v", cfg)
 	}
+	if d, err := cfg.SemanticTimeLimitValue(); cfg.SemanticTimeLimit == nil || err != nil || d <= 0 {
+		t.Errorf("semanticTimeLimit: %v, %v", d, err)
+	}
 	// Every lint rule is spelt out at its default level, and the settings
 	// validate against svparse's own checker.
 	lc := lint.Config{Rules: cfg.Lint.Rules, Ignore: cfg.Lint.Ignore}

@@ -5,6 +5,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 )
@@ -49,6 +50,16 @@ type Config struct {
 	// macros. Library ("-v") and reference files are read on their own either
 	// way.
 	CarryMacros *bool `yaml:"carryMacros,omitempty"`
+
+	// SemanticTimeLimit is how long one semantic diagnostics pass may run
+	// before it is given up, as a Go duration ("5m", "90s"); "0" is no limit.
+	// A pass given up publishes nothing and keeps the diagnostics already
+	// shown, so the limit never decides what is reported, only whether a
+	// design too slow to check is checked again before the workspace changes.
+	// Absent, it is DefaultSemanticTimeLimit. It is a string, not a duration,
+	// so that a value that does not parse is reported and replaced by the
+	// default rather than making the whole file unreadable.
+	SemanticTimeLimit *string `yaml:"semanticTimeLimit,omitempty"`
 
 	// SemanticNavigation makes go-to-definition, find-references and rename
 	// answer from svparse's semantic model (scopes, imports, instance ports and
@@ -103,6 +114,30 @@ func (c Config) SemanticTokensEnabled() bool {
 // LintEnabled reports whether lint findings are published.
 func (c Config) LintEnabled() bool {
 	return c.Lint == nil || c.Lint.Enabled == nil || *c.Lint.Enabled
+}
+
+// DefaultSemanticTimeLimit is the SemanticTimeLimit of a workspace that sets
+// none: generous, since a pass that ends early shows nothing, but bounded, so
+// that a design whose elaboration runs for an hour does not hold a processor
+// for that hour with nothing to show for it.
+const DefaultSemanticTimeLimit = "5m"
+
+// SemanticTimeLimitValue is SemanticTimeLimit as a duration, 0 for no limit.
+// A value that is not a duration, or is negative, is an error, with the
+// default returned beside it.
+func (c Config) SemanticTimeLimitValue() (time.Duration, error) {
+	def, _ := time.ParseDuration(DefaultSemanticTimeLimit)
+	if c.SemanticTimeLimit == nil {
+		return def, nil
+	}
+	d, err := time.ParseDuration(*c.SemanticTimeLimit)
+	if err == nil && d < 0 {
+		err = errors.New("semanticTimeLimit: negative duration " + *c.SemanticTimeLimit)
+	}
+	if err != nil {
+		return def, err
+	}
+	return d, nil
 }
 
 // SemanticDiagnosticsEnabled reports whether semantic diagnostics are on.

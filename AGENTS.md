@@ -114,9 +114,14 @@ Diagnostics:
   text when not on disk), and every held file the client is shown is
   published. `sv.Index.SetFile` does not write a scan whose settings changed
   while it ran; it scans again.
-- A pass has no wall-clock limit, since one would make what a file shows
-  depend on how fast it ran. Only an edit ends it early; svparse's own limits
-  (instances, depth, generate iterations) bound a runaway design.
+- No limit decides what is published: a pass either finishes and publishes
+  everything, or keeps and publishes nothing, so what a file shows never
+  depends on how fast the pass ran. An edit ends a pass early, and so does the
+  workspace's `semanticTimeLimit` (`semantic.PassLimits`); a pass given up at
+  the limit says so once and is not run again until the index or the settings
+  change (`Service.Abandoned`), so nothing may schedule or arm a pass for it.
+  svparse's own limits (instances, depth, generate iterations) bound a runaway
+  design.
 
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see
