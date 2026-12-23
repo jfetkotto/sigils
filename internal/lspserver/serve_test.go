@@ -115,6 +115,8 @@ endmodule
 	h := newSemanticHarness(t)
 	s := h.s
 	h.done = make(chan struct{}, 10000)
+	// Passes after the first are scoped.
+	s.semScopedAfter = 0
 	openText(t, s, uri, text)
 	at := protocol.TextDocumentPositionParams{TextDocument: protocol.TextDocumentIdentifier{URI: uri}, Position: protocol.Position{Line: 2, Character: 13}}
 	doc := at.TextDocument
@@ -163,17 +165,38 @@ endmodule
 	})
 	// The workspace is reread meanwhile, as after a filelist edit: the
 	// diagnostics pass is held back and let go again. The first reading also
-	// holds syntax errors back until its configuration is in place.
+	// holds syntax errors back until its configuration is in place. Every
+	// other reading counts as changing more than bootstrapFiles files, so its
+	// pass answers for the open documents and then runs the full pass at once.
+	many := make([]string, bootstrapFiles+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("file:///many%03d.sv", i)
+	}
 	reads := 0
 	run(func() {
 		reads++
 		s.holdSyntax()
 		s.beginIndexing()
 		s.publishDiagnostics(s.index.SetFile("file:///other.sv", fmt.Sprintf("module other; // %d\nendmodule\n", reads)))
+		if reads%2 == 0 {
+			s.markDirty(many)
+		}
 		s.configureSyntax()
 		s.releaseSyntax(nil)
 		s.endIndexing()
+		if reads%2 == 0 {
+			s.refreshSemantic() // as the debounce timer would, which the edits keep putting off
+		}
 	})
+	// The full pass's timer fires meanwhile, and the full pass that follows
+	// the open documents' runs (edits mostly cancel the pass before it).
+	run(func() {
+		s.mu.Lock()
+		s.semForceFull = true
+		s.mu.Unlock()
+		s.refreshSemantic()
+	})
+	run(func() { s.refreshFull(true) })
 	// A file on disk is closed and opened again, mostly as it was scanned
 	// (which leaves the index alone) and sometimes with other text.
 	reopenPath := filepath.Join(t.TempDir(), "reopen.sv")

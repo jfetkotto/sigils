@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jfetkotto/svparse/v2/ast"
 	"github.com/jfetkotto/svparse/v2/diag"
@@ -563,11 +564,19 @@ func (s *Service) diagnosticsFor(files map[string]bool) (byFile map[string][]dia
 	return byFile, s.gen
 }
 
+// PassHook, when set, is called by each pass once Edited can cancel it, with
+// whether it is the full pass. It exists for tests, which use it to make an
+// edit land while a pass runs; production code leaves it nil.
+var PassHook atomic.Pointer[func(full bool)]
+
 // computeLocked runs the checks over files (all, if nil) and groups what they
 // find by file. ok is false if an edit cancelled it.
 func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[string][]diag.Diagnostic, ok bool) {
 	run, done := s.running(s.gen)
 	defer done()
+	if hook := PassHook.Load(); hook != nil {
+		(*hook)(files == nil)
+	}
 	var set diag.Set
 	want := func(ds []diag.Diagnostic) {
 		for _, d := range ds {
