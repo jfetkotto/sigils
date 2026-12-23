@@ -45,6 +45,15 @@ func (ix *Index) recordMissesLocked(uri string, reads []includeRead) {
 	}
 }
 
+// OnIncludes sets f to be called after each scan that changed the includes of
+// the file it scanned, resolved or not, whoever asked for the scan. It is
+// called with no lock held, on the goroutine that called SetFile.
+func (ix *Index) OnIncludes(f func(uri string)) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.onIncludes = f
+}
+
 // MissedBy returns the files whose last scan could not resolve an `include
 // that the file at uri may satisfy, going by its name alone: the files to scan
 // again when uri appears.

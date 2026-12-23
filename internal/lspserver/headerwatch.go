@@ -2,8 +2,11 @@ package lspserver
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
@@ -19,6 +22,42 @@ type reading struct {
 	// headers it finds, so that the next reading drops those it does not find
 	// again.
 	known map[string]bool
+	// retry, if set, says a filelist that is there could not be read: it is
+	// asked again and again whether one can be now, *retryAfter apart, which
+	// grows each time.
+	retry      func() bool
+	retryAfter *time.Duration
+}
+
+// includeChanges collects the files whose includes a scan changed. A scan may
+// be anyone's, an edit's or the macro timer's as well as the watcher's own, and
+// the header it is the first to reach has to be watched whoever that was. Only
+// watchFiles can do so, so it is woken to take them.
+type includeChanges struct {
+	mu   sync.Mutex
+	uris map[string]bool
+	wake chan struct{} // holds one wake-up, so add never waits
+}
+
+func (c *includeChanges) add(uri string) {
+	c.mu.Lock()
+	if c.uris == nil {
+		c.uris = make(map[string]bool)
+	}
+	c.uris[uri] = true
+	c.mu.Unlock()
+	select {
+	case c.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *includeChanges) take() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	uris := slices.Collect(maps.Keys(c.uris))
+	c.uris = nil
+	return uris
 }
 
 // allIncludeDirs is the design's include directories and those of the

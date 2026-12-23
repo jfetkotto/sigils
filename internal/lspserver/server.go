@@ -115,6 +115,9 @@ type Server struct {
 	tokMu  sync.Mutex
 	tokens map[string]cachedTokens
 
+	// rescanned holds the files whose includes a scan changed, for watchFiles.
+	rescanned includeChanges
+
 	// watchDebounce is set once by NewServer -- see defaultWatchDebounce.
 	watchDebounce time.Duration
 	// macroTimer brings files up to date macroDebounce after a `define
@@ -122,6 +125,12 @@ type Server struct {
 	macroTimer    *time.Timer
 	macroDebounce time.Duration
 	macroDone     func()
+	// syncMu is held by whoever brings the index in line with the disk: a
+	// reading of the workspace, the watcher's batch, or refreshMacros. Without
+	// it one that had read a file, or listed it as stale, could write it after
+	// another had scanned a newer text or dropped it, and nothing would notice.
+	// A message handler must not take it, as a reading may take long.
+	syncMu sync.Mutex
 
 	// includerTimers holds, by includer URI, the rescan scheduleIncluder has
 	// waiting after an edit to a header it includes; guarded by mu.
@@ -163,6 +172,8 @@ func NewServer(log commonlog.Logger) *Server {
 		includerDebounce: defaultIncluderDebounce,
 	}
 	index.OnStaleMacros(s.scheduleMacros)
+	s.rescanned.wake = make(chan struct{}, 1)
+	index.OnIncludes(s.rescanned.add)
 	s.setPassLimit(workspace.Config{})
 	return s
 }

@@ -99,9 +99,6 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		}
 	}
 
-	// Before shareMacros, which is the first to read them.
-	forEachParallel(ctx, len(all), func(i int) { found.stamps.noteFile(all[i]) })
-
 	// The design's files share macros, which has to be worked out in order
 	// before they are scanned.
 	s.shareMacros(discoverer, all)
@@ -318,11 +315,16 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // before it changes the index: until then the index holds the whole workspace
 // as last read, so holding the pass would only delay diagnostics, and
 // indefinitely if a filelist could not be read.
-func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
+//
+// ended is closed once nothing is read or watched any more.
+func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) (ended <-chan struct{}) {
 	s.holdSyntax()
 	s.beginIndexing()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		var prev map[string]bool
+		retryAfter := s.watchDebounce
 		for first := true; ; first = false {
 			found := s.discover(ctx, discoverer)
 			if !first {
@@ -340,12 +342,18 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 				filelists = fp.VisitedFilelists()
 				r.includeDirs = allIncludeDirs(fp.IncludeDirs(), found.files)
 			}
+			if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
+				r.retry, r.retryAfter = fc.FilelistReadable, &retryAfter
+			} else {
+				retryAfter = s.watchDebounce
+			}
 
 			if !s.watchFiles(ctx, files, filelists, r) {
 				return
 			}
 		}
 	}()
+	return done
 }
 
 // rebuildIndex runs one full discovery+scan pass and reconciles the index
@@ -362,9 +370,12 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 // applyRebuild is the part of rebuildIndex that comes after discovery, and the
 // only part that changes the index.
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	files := s.applyDiscovery(ctx, discoverer, found)
-	// A header may itself include one that no listed file's scan found, if the
-	// files changed meanwhile, so what was found is followed until that is all.
+	// A header scanned for itself may include one that no listed file's scan
+	// reached, as it has other macros then, so this goes on until none is new.
+	// watchFiles would find them too, but after the semantic pass had begun.
 	var unread []workspace.SourceFile
 	for {
 		headers, failed := s.scanIncludeDiscoveredFiles(ctx, append(files, unread...), found.stamps)

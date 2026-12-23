@@ -5,10 +5,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jfetkotto/svparse/v2/ast"
 
 	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
@@ -100,8 +103,8 @@ func renameT(t *testing.T, from, to string) {
 func startReading(t *testing.T, s *Server, d workspace.Discoverer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	s.indexAndWatch(ctx, d)
+	ended := s.indexAndWatch(ctx, d)
+	t.Cleanup(func() { cancel(); <-ended }) // before the files are removed; see badDescriptor
 }
 
 // waitArmed waits for watchFiles to have registered its directories once more.
@@ -484,4 +487,184 @@ func TestNewHeaderScannedByAnEditFirst(t *testing.T) {
 
 	writeFileT(t, header, "module changed_header;\nendmodule\n")
 	waitForModule(t, s, "changed_header", true)
+}
+
+// unreadableT takes away the permission to read path, and returns what gives
+// it back.
+func unreadableT(t *testing.T, path string) (restore func()) {
+	t.Helper()
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("this user can read any file")
+	}
+	return func() {
+		if err := os.Chmod(path, 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// A filelist that is there but cannot be read is read as soon as it can be,
+// though neither its size nor its time shows that anything has changed.
+func TestFilelistUnreadableForAWhile(t *testing.T) {
+	for _, when := range []string{"during one reading", "until after the watch"} {
+		t.Run(when, func(t *testing.T) {
+			s, dir, d := unwatchedWorkspace(t)
+			top := filepath.Join(dir, "top.f")
+			var restore func()
+			d.beforeWatch = func() {
+				writeFileT(t, top, "top.sv\nextra.sv\n# leaf.sv is not named any more\n")
+				restore = unreadableT(t, top)
+			}
+			armed := make(chan struct{}, 1000)
+			s.watchArmed = func() { armed <- struct{}{} }
+			var readings atomic.Int32
+			d.afterFiles = func(reading int) {
+				readings.Store(int32(reading))
+				if reading == 2 && when == "during one reading" {
+					restore()
+				}
+			}
+			startReading(t, s, d)
+			waitArmed(t, armed)
+			waitArmed(t, armed)
+			if when == "until after the watch" {
+				waitForModule(t, s, "leaf", true) // kept meanwhile
+				restore()
+			}
+			waitForModule(t, s, "extra", true)
+			waitForModule(t, s, "leaf", false)
+			if n := readings.Load(); n != 3 {
+				t.Errorf("the workspace was read %d times, want 3: at first, for the change, and once the filelist could be read", n)
+			}
+		})
+	}
+}
+
+// A header that the macro timer's scan is the first to reach, or to miss, is
+// watched and scanned like one reached any other way, and so is one that an
+// edit not yet saved is the first to name.
+func TestHeaderFirstReachedByTheMacroTimer(t *testing.T) {
+	for _, c := range []struct {
+		name          string
+		missing, edit bool
+	}{
+		{name: "there"}, {name: "missing", missing: true},
+		{name: "there, by an edit", edit: true}, {name: "missing, by an edit", missing: true, edit: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s, dir, d := unwatchedWorkspace(t)
+			header := filepath.Join(dir, "inc", "h.svh")
+			mkdirT(t, filepath.Dir(header))
+			writeFileT(t, filepath.Join(dir, "top.f"), "+incdir+inc\na.sv\nb.sv\n")
+			writeFileT(t, filepath.Join(dir, "a.sv"), "module a;\nendmodule\n")
+			writeFileT(t, filepath.Join(dir, "b.sv"), "`ifdef USE\n`include \"h.svh\"\nmodule used;\nendmodule\n`endif\n")
+			if !c.missing {
+				writeFileT(t, header, "module h1;\nendmodule\n")
+			}
+			armed := make(chan struct{}, 8)
+			s.watchArmed = func() { armed <- struct{}{} }
+			startReading(t, s, d)
+			waitArmed(t, armed)
+			if c.edit {
+				openText(t, s, pathToURI(filepath.Join(dir, "b.sv")), "`include \"h.svh\"\nmodule used;\nendmodule\n")
+			} else {
+				writeFileT(t, filepath.Join(dir, "a.sv"), "`define USE\nmodule a;\nendmodule\n")
+			}
+			waitForModule(t, s, "used", true)
+			if c.missing {
+				writeFileT(t, header, "module h1;\nendmodule\n")
+			}
+			waitForModule(t, s, "h1", true)
+			waitForTree(t, s, header)
+			writeFileT(t, header, "module h2_changed;\nendmodule\n")
+			waitForModule(t, s, "h2_changed", true)
+		})
+	}
+}
+
+func hasTree(s *Server, path string) bool {
+	return slices.ContainsFunc(s.index.Snapshot().Files, func(f *ast.File) bool { return f.Path == pathToURI(path) })
+}
+
+// waitForTree waits for the file at path to have been scanned for itself.
+func waitForTree(t *testing.T, s *Server, path string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !hasTree(s, path) {
+		if time.Now().After(deadline) {
+			t.Fatalf("%s has no parse tree", path)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// A file that a reading drops while the macro timer's refresh is scanning it
+// stays dropped.
+func TestFileDroppedWhileTheMacroTimerScansIt(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	top := filepath.Join(dir, "top.f")
+	writeFileT(t, top, "extra.sv\nleaf.sv\n")
+	writeFileT(t, filepath.Join(dir, "leaf.sv"), "module leaf;\nendmodule\n`ifdef USE\n`endif\n")
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	scanning := make(chan struct{})
+	afterScanOf(t, filepath.Join(dir, "leaf.sv"), func() {
+		writeFileT(t, top, "extra.sv\n")
+		select { // the scan is written last if a reading can overtake it
+		case <-armed:
+		case <-time.After(200 * time.Millisecond):
+		}
+		close(scanning)
+	})
+	writeFileT(t, filepath.Join(dir, "extra.sv"), "`define USE\nmodule extra;\nendmodule\n")
+	<-scanning
+	waitForModule(t, s, "leaf", false)
+	s.syncMu.Lock() // the refresh has ended
+	defer s.syncMu.Unlock()
+	if _, ok := s.index.Lookup("leaf"); ok {
+		t.Error("leaf.sv is back in the index")
+	}
+}
+
+// A header that only another header's own scan reaches is scanned by the
+// reading itself. That scan has other macros than the including file, here a
+// library's, which shares none.
+func TestHeaderReachedOnlyFromAHeader(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	writeFileT(t, filepath.Join(dir, "top.f"), "-v lib.sv\n")
+	writeFileT(t, filepath.Join(dir, "lib.sv"), "`define IN_LIB\n`include \"outer.svh\"\n")
+	writeFileT(t, filepath.Join(dir, "outer.svh"), "`ifndef IN_LIB\n`include \"inner.svh\"\n`endif\n")
+	writeFileT(t, filepath.Join(dir, "inner.svh"), "module inner;\nendmodule\n")
+	s.rebuildIndex(t.Context(), d, nil)
+	if !hasTree(s, filepath.Join(dir, "inner.svh")) {
+		t.Error("inner.svh was not scanned")
+	}
+}
+
+// A header of a file that is open in the editor but not the workspace's does
+// not become the workspace's either.
+func TestHeaderOfAnUnlistedFile(t *testing.T) {
+	s, dir, d := unwatchedWorkspace(t)
+	header := filepath.Join(dir, "own.svh")
+	writeFileT(t, header, "module in_header;\nendmodule\n")
+	armed := make(chan struct{}, 8)
+	s.watchArmed = func() { armed <- struct{}{} }
+	startReading(t, s, d)
+	waitArmed(t, armed)
+	openText(t, s, pathToURI(filepath.Join(dir, "unlisted.sv")), "`include \"own.svh\"\n")
+	waitForModule(t, s, "in_header", true)
+	// By the second change the batch of the first has ended, and with it
+	// whatever the scan above asked for.
+	for _, module := range []string{"first", "second", "third"} {
+		writeFileT(t, filepath.Join(dir, "leaf.sv"), "module "+module+";\nendmodule\n")
+		waitForModule(t, s, module, true)
+	}
+	if hasTree(s, header) {
+		t.Error("own.svh was scanned for itself")
+	}
 }

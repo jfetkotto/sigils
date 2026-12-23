@@ -199,6 +199,30 @@ type readFilelist struct {
 	name  string
 	info  fs.FileInfo
 	watch []string // where a change to it shows
+	// unreadable marks a filelist that reading failed for another reason than
+	// its absence.
+	unreadable bool
+}
+
+// FilelistsUnreadable implements FilelistChecker.
+func (d *FilelistDiscoverer) FilelistsUnreadable() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.ContainsFunc(d.read, func(r readFilelist) bool { return r.unreadable })
+}
+
+// FilelistReadable implements FilelistChecker.
+func (d *FilelistDiscoverer) FilelistReadable() bool {
+	d.mu.Lock()
+	read := d.read
+	d.mu.Unlock()
+	return slices.ContainsFunc(read, func(r readFilelist) bool {
+		if !r.unreadable {
+			return false
+		}
+		_, err := os.ReadFile(r.name)
+		return err == nil
+	})
 }
 
 // lookUp resolves path as the operating system does when it opens it, so a ".."
@@ -331,6 +355,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 	} else if data, err = os.ReadFile(resolved); errors.Is(err, fs.ErrNotExist) {
 		read.info = nil
 	}
+	read.unreadable = err != nil && !errors.Is(err, fs.ErrNotExist)
 	st.read = append(st.read, read)
 	if err != nil {
 		d.mu.Lock()

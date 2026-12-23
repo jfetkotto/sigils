@@ -65,6 +65,12 @@ type FilelistProvider interface {
 // the watch is in place, since a change made before that produces no event.
 type FilelistChecker interface {
 	FilelistsChanged() bool
+
+	// FilelistsUnreadable reports whether the last Files() call found a filelist
+	// that is there but could not be read, and FilelistReadable whether one of
+	// those can be now. No difference on disk need show that, nor any event.
+	FilelistsUnreadable() bool
+	FilelistReadable() bool
 }
 
 // StaticDiscoverer remembers the roots reported at initialize time. It

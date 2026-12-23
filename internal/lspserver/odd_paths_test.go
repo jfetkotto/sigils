@@ -1,9 +1,11 @@
 package lspserver
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -52,6 +54,17 @@ func oddWorkspace(t *testing.T, filelist string, root func(dir string) string) (
 	return s, dir, workspace.NewFilelistDiscoverer(workspace.Root{Path: path}, workspace.Config{Filelists: []string{"top.f"}}, func(msg string) { t.Log(msg) })
 }
 
+// countingDiscoverer counts the readings of the workspace.
+type countingDiscoverer struct {
+	*workspace.FilelistDiscoverer
+	readings atomic.Int32
+}
+
+func (d *countingDiscoverer) Files(ctx context.Context, root workspace.Root) ([]workspace.SourceFile, error) {
+	d.readings.Add(1)
+	return d.FilelistDiscoverer.Files(ctx, root)
+}
+
 // A workspace that nobody touches is read once, however its files are named. A
 // path resolved in one way when it is read and in another when it is compared
 // would look changed each time, and have the workspace read without end.
@@ -84,16 +97,18 @@ func TestUntouchedWorkspaceIsReadOnce(t *testing.T) {
 		{name: "root past a missing directory", filelist: "x.sv\nno.sv", root: func(dir string) string { return dir + "/build/.." }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, _, d := oddWorkspace(t, c.filelist, c.root)
+			s, dir, d := oddWorkspace(t, c.filelist, c.root)
 			armed := make(chan struct{}, 1000)
 			s.watchArmed = func() { armed <- struct{}{} }
-			startReading(t, s, d)
+			counted := &countingDiscoverer{FilelistDiscoverer: d}
+			startReading(t, s, counted)
 			waitArmed(t, armed)
-			waitForModule(t, s, "top", true)
-			select {
-			case <-armed:
-				t.Fatal("the workspace was read again though nothing changed")
-			case <-time.After(100 * time.Millisecond): // a second reading takes a few
+			// A reading that is due comes before the event for this change is
+			// handled, and then finds the change itself.
+			writeFileT(t, filepath.Join(dir, "top.sv"), "module changed;\nendmodule\n")
+			waitForModule(t, s, "changed", true)
+			if n := counted.readings.Load(); n != 1 {
+				t.Fatalf("the workspace was read %d times though no filelist changed", n)
 			}
 		})
 	}
@@ -163,17 +178,19 @@ func TestDanglingLinkComesToLeadSomewhere(t *testing.T) {
 // Files that come and go beside a listed link that leads nowhere are nothing
 // to read the workspace again for.
 func TestFilesBesideADanglingLink(t *testing.T) {
-	s, dir, d := oddWorkspace(t, "links/dangling.sv", nil)
+	s, dir, d := oddWorkspace(t, "+incdir+links\nlinks/dangling.sv", nil)
 	armed := make(chan struct{}, 1000)
 	s.watchArmed = func() { armed <- struct{}{} }
-	startReading(t, s, d)
+	counted := &countingDiscoverer{FilelistDiscoverer: d}
+	startReading(t, s, counted)
 	waitArmed(t, armed)
-	for _, name := range []string{"a.log", "z.log"} {
-		writeFileT(t, filepath.Join(dir, "links", name), "x")
-		select {
-		case <-armed:
-			t.Fatalf("the workspace was read again for %s", name)
-		case <-time.After(100 * time.Millisecond):
-		}
+	writeFileT(t, filepath.Join(dir, "links", "z.log"), "x")
+	writeFileT(t, filepath.Join(dir, "links", "a.log"), "x")
+	// top.sv includes this one, so its event is seen to be handled, after those
+	// of the others in the directory.
+	writeFileT(t, filepath.Join(dir, "links", "absent.svh"), "module present;\nendmodule\n")
+	waitForModule(t, s, "present", true)
+	if n := counted.readings.Load(); n != 1 {
+		t.Fatalf("the workspace was read %d times though no filelist changed", n)
 	}
 }

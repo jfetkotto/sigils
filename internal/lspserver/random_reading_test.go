@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -23,12 +24,15 @@ import (
 // are filelists (one nested), listed sources and headers (one in an include
 // directory, one reached only through another). With odd set, top.f also names
 // files by paths that lead nowhere, though they would if ".." were taken out of
-// them, and one through a link that dangles while its target is missing.
+// them, and one through a link that dangles while its target is missing. With
+// conditional set, files include and define under an `ifdef, so what one
+// includes can depend on another, and a header that may only be reached that way
+// is alone in its directory.
 type randomWorkspace struct {
-	t     *testing.T
-	dir   string
-	files []string
-	odd   bool
+	t                *testing.T
+	dir              string
+	files            []string
+	odd, conditional bool
 
 	mu   sync.Mutex
 	rng  *rand.Rand
@@ -41,6 +45,9 @@ var randomFiles = []string{"top.f", "nested.f", "a.sv", "b.sv", "c.sv", "d.sv", 
 
 // The file that top.f names as links/e.sv.
 const linkedFile = "target/e.sv"
+
+// The header that is only included under an `ifdef.
+const conditionalHeader = "other/h4.svh"
 
 // text makes up the contents of name. The sources and headers define and test
 // each other's macros, so an out-of-date scan of any one shows in others.
@@ -61,6 +68,9 @@ func (w *randomWorkspace) text(name string) string {
 		if w.odd {
 			odd = pick(.5, w.dir+"/none/../b.sv") + pick(.5, w.dir+"/link/../c.sv") + pick(.5, "-f "+w.dir+"/none/../nested.f") + pick(.8, "links/e.sv")
 		}
+		if w.conditional {
+			odd += "+incdir+other\n"
+		}
 		return "+incdir+inc\n" + odd + pick(.8, "a.sv") + pick(.8, "b.sv") + pick(.8, "nested.f") + pick(.8, "c.sv") + "# " + pad + "\n"
 	case name == "nested.f":
 		return pick(.3, "+define+Q") + pick(.8, "d.sv") + "# " + pad + "\n"
@@ -73,19 +83,41 @@ func (w *randomWorkspace) text(name string) string {
 	if filepath.Ext(name) == ".sv" {
 		out += pick(.6, "`include \"h1.svh\"") + pick(.6, "`include \"h2.svh\"")
 	}
+	if w.conditional && name != conditionalHeader {
+		out += pick(.6, "`ifdef "+macro()+"\n`include \"h4.svh\"\n`endif") + pick(.4, "`ifdef "+macro()+"\n`define "+macro()+"\n`endif")
+	}
 	out += pick(.5, "`define "+macro()) + pick(.2, "`undef "+macro())
 	return out + fmt.Sprintf("`ifdef %s\nmodule %s_with_%s;\nendmodule\n`else\nmodule %s_%d;\nendmodule\n`endif\n// %s\n", m, stem, m, stem, w.n, pad)
 }
 
-// write gives name a new text. On macOS, fsnotify v1.10.1 can close a
-// descriptor twice when a watcher is closed as a file it watches is deleted,
-// and the second close may hit the file being written here: that write is made
-// again, as it is the test's own and says nothing about the server.
+// badDescriptor reports whether err is what a test's own file access gets when
+// fsnotify closes its descriptor. On macOS v1.10.1 can close one twice when a
+// watcher is closed as a file it watches is deleted, and by the second time the
+// number may be this file's, and then a directory's in its place. It says
+// nothing about the server, so the access is made again.
+func badDescriptor(err error) bool {
+	return errors.Is(err, syscall.EBADF) || errors.Is(err, syscall.EISDIR)
+}
+
+// read returns the text of name, or "" if it is not there.
+func (w *randomWorkspace) read(name string) string {
+	path := filepath.Join(w.dir, name)
+	text, err := os.ReadFile(path)
+	for badDescriptor(err) {
+		text, err = os.ReadFile(path)
+	}
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		w.t.Error(err)
+	}
+	return string(text)
+}
+
+// write gives name a new text.
 func (w *randomWorkspace) write(name string) {
 	text := []byte(w.text(name))
 	path := filepath.Join(w.dir, name)
 	err := os.WriteFile(path, text, 0o644)
-	for errors.Is(err, syscall.EBADF) {
+	for badDescriptor(err) {
 		err = os.WriteFile(path, text, 0o644)
 	}
 	if err != nil {
@@ -137,13 +169,17 @@ func (w *randomWorkspace) stop() {
 }
 
 // indexed describes what the index of s holds for the workspace's files, and
-// what is wrong with it whatever a fresh server holds. Two things may differ
+// what is wrong with it whatever a fresh server holds. Three things may differ
 // from a fresh server's, as they may after any edit, and are left out:
 //
 //   - A header's declarations are those of the last scan to reach it, its own
 //     or an includer's, which has other macros: they are only checked to be in
-//     the header's text as it is.
+//     the header's text as it is. Its errors are too, but they can only differ
+//     in the conditional mode, where they are left out.
 //   - A header that no source includes any more stays until the next reading.
+//   - What a header's own scan includes under an `ifdef goes by the macros its
+//     first includer left when it was scanned, and it is not scanned again when
+//     those change.
 func (w *randomWorkspace) indexed(s *Server) string {
 	var b strings.Builder
 	trees := map[string]bool{}
@@ -153,6 +189,9 @@ func (w *randomWorkspace) indexed(s *Server) string {
 	names := slices.Clone(randomFiles)
 	if w.odd {
 		names = append(names, "links/e.sv") // the index has it by the name it is listed under
+	}
+	if w.conditional {
+		names = append(names, conditionalHeader)
 	}
 	reached := map[string]bool{}
 	for _, name := range names {
@@ -170,22 +209,28 @@ func (w *randomWorkspace) indexed(s *Server) string {
 		if header && !reached[uri] {
 			continue
 		}
-		includes := s.index.IncludesOf(uri)
-		slices.Sort(includes)
-		fmt.Fprintf(&b, "%s: scanned %t, includes", name, trees[uri])
-		for _, inc := range includes {
-			fmt.Fprintf(&b, " %s", filepath.Base(inc))
+		fmt.Fprintf(&b, "%s: scanned %t", name, trees[uri])
+		if !header || !w.conditional {
+			includes := s.index.IncludesOf(uri)
+			slices.Sort(includes)
+			b.WriteString(", includes")
+			for _, inc := range includes {
+				fmt.Fprintf(&b, " %s", filepath.Base(inc))
+			}
+			fmt.Fprintf(&b, ", misses %d", len(misses[uri]))
 		}
-		fmt.Fprintf(&b, ", misses %d", len(misses[uri]))
-		text, _ := os.ReadFile(path)
+		text := w.read(name)
 		for _, d := range s.index.FileDeclarations(uri) {
 			if !header {
 				fmt.Fprintf(&b, ", declares %s", d.Name)
-			} else if !strings.Contains(string(text), "module "+d.Name+";") {
+			} else if !strings.Contains(text, "module "+d.Name+";") {
 				fmt.Fprintf(&b, ", declares %s, which is not in it", d.Name)
 			}
 		}
 		for _, d := range s.index.Diagnostics(uri) {
+			if header && w.conditional {
+				break
+			}
 			fmt.Fprintf(&b, ", error at %d: %s", d.Line, d.Message)
 		}
 		b.WriteString("\n")
@@ -197,7 +242,7 @@ func (w *randomWorkspace) indexed(s *Server) string {
 func (w *randomWorkspace) texts() string {
 	var b strings.Builder
 	for _, name := range w.files {
-		if text, err := os.ReadFile(filepath.Join(w.dir, name)); err == nil {
+		if text := w.read(name); text != "" {
 			fmt.Fprintf(&b, "=== %s\n%s", name, text)
 		}
 	}
@@ -228,12 +273,15 @@ func (d *everyWatchDiscoverer) VisitedFilelists() []string {
 // before it is written, before and after the watch starts), from a seed for
 // each sequence. SIGILS_SEQUENCES asks for more sequences than CI runs, and
 // SIGILS_FIRST_SEQUENCE for one that failed to be run again.
-func TestRandomChangesDuringReading(t *testing.T) { testRandomChanges(t, false) }
+func TestRandomChangesDuringReading(t *testing.T) { testRandomChanges(t, false, false) }
 
 // The same with odd paths in the filelist.
-func TestRandomChangesWithOddPaths(t *testing.T) { testRandomChanges(t, true) }
+func TestRandomChangesWithOddPaths(t *testing.T) { testRandomChanges(t, true, false) }
 
-func testRandomChanges(t *testing.T, odd bool) {
+// The same with includes and defines that depend on macros.
+func TestRandomChangesWithConditionals(t *testing.T) { testRandomChanges(t, false, true) }
+
+func testRandomChanges(t *testing.T, odd, conditional bool) {
 	sequences := 100
 	if n, err := strconv.Atoi(os.Getenv("SIGILS_SEQUENCES")); err == nil {
 		sequences = n
@@ -242,7 +290,7 @@ func testRandomChanges(t *testing.T, odd bool) {
 	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
 	first, _ := strconv.Atoi(os.Getenv("SIGILS_FIRST_SEQUENCE"))
 	for seed := first; seed < first+sequences; seed++ {
-		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), files: randomFiles, odd: odd, rng: rand.New(rand.NewPCG(81, uint64(seed)))}
+		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), files: randomFiles, odd: odd, conditional: conditional, rng: rand.New(rand.NewPCG(81, uint64(seed)))}
 		mkdirT(t, filepath.Join(w.dir, "inc"))
 		if odd {
 			w.files = append(slices.Clone(randomFiles), linkedFile)
@@ -251,6 +299,10 @@ func testRandomChanges(t *testing.T, odd bool) {
 			}
 			symlinkT(t, filepath.Join("..", linkedFile), filepath.Join(w.dir, "links", "e.sv"))
 			symlinkT(t, filepath.Join("elsewhere", "deep"), filepath.Join(w.dir, "link"))
+		}
+		if conditional {
+			w.files = append(slices.Clone(randomFiles), conditionalHeader)
+			mkdirT(t, filepath.Join(w.dir, "other"))
 		}
 		for _, name := range w.files {
 			if w.rng.IntN(8) > 0 {
@@ -280,25 +332,39 @@ func testRandomChanges(t *testing.T, odd bool) {
 			}
 		}
 		ctx, cancel := context.WithCancel(context.Background())
-		s.indexAndWatch(ctx, d)
+		ended := s.indexAndWatch(ctx, d)
 		<-armed
 		w.stop()
 
-		fresh := newTestServer()
-		freshDiscoverer := workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil)
-		fresh.rebuildIndex(ctx, freshDiscoverer, nil)
-		if freshDiscoverer.FilelistsChanged() {
-			t.Errorf("sequence %d: a filelist looks changed though nothing has touched it since\n%s\nfiles:\n%s", seed, strings.Join(w.log, "\n"), w.texts())
+		// fresh is what a new server holds. A file it could not read (see
+		// badDescriptor) would be missing from that, and nothing watches for it,
+		// so it is asked for again while the two differ.
+		fresh := func() string {
+			fresh := newTestServer()
+			d := workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil)
+			fresh.rebuildIndex(ctx, d, nil)
+			if d.FilelistsChanged() {
+				t.Errorf("sequence %d: a filelist looks changed though nothing has touched it since\n%s\nfiles:\n%s", seed, strings.Join(w.log, "\n"), w.texts())
+			}
+			return w.indexed(fresh)
 		}
-		want := w.indexed(fresh)
+		want := fresh()
 		deadline := time.Now().Add(10 * time.Second)
-		for got := w.indexed(s); got != want; got = w.indexed(s) {
+		for i := 1; ; i++ {
+			got := w.indexed(s)
+			if got == want {
+				break
+			}
 			if time.Now().After(deadline) {
 				t.Errorf("sequence %d:\n%s\nindex:\n%s\na fresh server's:\n%s\nfiles:\n%s", seed, strings.Join(w.log, "\n"), got, want, w.texts())
 				break
 			}
 			time.Sleep(time.Millisecond)
+			if i%500 == 0 {
+				want = fresh()
+			}
 		}
 		cancel()
+		<-ended
 	}
 }

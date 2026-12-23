@@ -595,11 +595,13 @@ func TestFilelistsChangedOnceForOneDifference(t *testing.T) {
 	writeFile(t, path, "module x; // edited\nendmodule\n")
 	check("rewritten", true)
 	check("untouched after that", false)
-	// Its own size and time are as before.
-	time.Sleep(20 * time.Millisecond) // more than a tick of the clock files are stamped with
-	for _, move := range [][2]string{{path, path + ".away"}, {path + ".away", path}} {
-		if err := os.Rename(move[0], move[1]); err != nil {
-			t.Fatal(err)
+	// Its own size and time are as before, but not its directory's, once the
+	// clock that files are stamped with has ticked.
+	for was := StatOrNil(dir); SameOnDisk(was, StatOrNil(dir)); {
+		for _, move := range [][2]string{{path, path + ".away"}, {path + ".away", path}} {
+			if err := os.Rename(move[0], move[1]); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	check("moved away and back", true)
