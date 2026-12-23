@@ -135,13 +135,17 @@ are listed there and at `watchFiles`. It rests on these rules:
   that fails (`readStamps`), and `watchFiles` compares the files with that once
   the watch is in place. Anything new that is read and watched needs both.
 - A filelist, or a source file one names, that is not there is recorded and
-  watched like the rest, and the workspace is read again when it appears. While
-  a filelist is missing its last text stands in for it, so its files stay; they
-  go when no filelist names it any more.
+  watched like the rest, and the workspace is read again when it appears, also
+  as the target of a dangling symlink that a filelist names. While a filelist is
+  missing its last text stands in for it, so its files stay; they go when no
+  filelist names it any more.
 - An `include` that does not resolve is remembered (`sv.Index.Misses`), and
   its file is scanned again when a file it may mean appears (`headerWatch`).
 - Whatever starts being watched later is watched first and read after.
 - Something that stays missing is looked for once, and must never look changed.
+  Compare a file by looking up the same name in the same way as when it was
+  read (`lookUp`), never by a path worked out from it: cleaning a path with
+  `..` can lead to another file.
 
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see

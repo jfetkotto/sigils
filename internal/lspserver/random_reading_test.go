@@ -21,10 +21,14 @@ import (
 
 // randomWorkspace changes the files of a small workspace at random. Its files
 // are filelists (one nested), listed sources and headers (one in an include
-// directory, one reached only through another).
+// directory, one reached only through another). With odd set, top.f also names
+// files by paths that lead nowhere, though they would if ".." were taken out of
+// them, and one through a link that dangles while its target is missing.
 type randomWorkspace struct {
-	t   *testing.T
-	dir string
+	t     *testing.T
+	dir   string
+	files []string
+	odd   bool
 
 	mu   sync.Mutex
 	rng  *rand.Rand
@@ -34,6 +38,9 @@ type randomWorkspace struct {
 }
 
 var randomFiles = []string{"top.f", "nested.f", "a.sv", "b.sv", "c.sv", "d.sv", "h1.svh", "inc/h2.svh", "h3.svh"}
+
+// The file that top.f names as links/e.sv.
+const linkedFile = "target/e.sv"
 
 // text makes up the contents of name. The sources and headers define and test
 // each other's macros, so an out-of-date scan of any one shows in others.
@@ -50,7 +57,11 @@ func (w *randomWorkspace) text(name string) string {
 	stem := strings.TrimSuffix(filepath.Base(name), filepath.Ext(name))
 	switch {
 	case name == "top.f":
-		return "+incdir+inc\n" + pick(.8, "a.sv") + pick(.8, "b.sv") + pick(.8, "nested.f") + pick(.8, "c.sv") + "# " + pad + "\n"
+		odd := ""
+		if w.odd {
+			odd = pick(.5, w.dir+"/none/../b.sv") + pick(.5, w.dir+"/link/../c.sv") + pick(.5, "-f "+w.dir+"/none/../nested.f") + pick(.8, "links/e.sv")
+		}
+		return "+incdir+inc\n" + odd + pick(.8, "a.sv") + pick(.8, "b.sv") + pick(.8, "nested.f") + pick(.8, "c.sv") + "# " + pad + "\n"
 	case name == "nested.f":
 		return pick(.3, "+define+Q") + pick(.8, "d.sv") + "# " + pad + "\n"
 	}
@@ -90,7 +101,7 @@ func (w *randomWorkspace) change(where string, p float64) {
 		return
 	}
 	w.left--
-	name := randomFiles[w.rng.IntN(len(randomFiles))]
+	name := w.files[w.rng.IntN(len(w.files))]
 	path := filepath.Join(w.dir, name)
 	op := "rewrite"
 	_, err := os.Stat(path)
@@ -139,8 +150,12 @@ func (w *randomWorkspace) indexed(s *Server) string {
 	for _, f := range s.index.Snapshot().Files {
 		trees[f.Path] = true
 	}
+	names := slices.Clone(randomFiles)
+	if w.odd {
+		names = append(names, "links/e.sv") // the index has it by the name it is listed under
+	}
 	reached := map[string]bool{}
-	for _, name := range randomFiles {
+	for _, name := range names {
 		if filepath.Ext(name) == ".sv" {
 			for _, inc := range s.index.IncludesOf(pathToURI(filepath.Join(w.dir, name))) {
 				reached[inc] = true
@@ -148,7 +163,7 @@ func (w *randomWorkspace) indexed(s *Server) string {
 		}
 	}
 	misses := s.index.Misses()
-	for _, name := range randomFiles {
+	for _, name := range names {
 		path := filepath.Join(w.dir, name)
 		uri := pathToURI(path)
 		header := filepath.Ext(name) == ".svh"
@@ -181,7 +196,7 @@ func (w *randomWorkspace) indexed(s *Server) string {
 // texts is the workspace's files as they are, for a failure's message.
 func (w *randomWorkspace) texts() string {
 	var b strings.Builder
-	for _, name := range randomFiles {
+	for _, name := range w.files {
 		if text, err := os.ReadFile(filepath.Join(w.dir, name)); err == nil {
 			fmt.Fprintf(&b, "=== %s\n%s", name, text)
 		}
@@ -213,7 +228,12 @@ func (d *everyWatchDiscoverer) VisitedFilelists() []string {
 // before it is written, before and after the watch starts), from a seed for
 // each sequence. SIGILS_SEQUENCES asks for more sequences than CI runs, and
 // SIGILS_FIRST_SEQUENCE for one that failed to be run again.
-func TestRandomChangesDuringReading(t *testing.T) {
+func TestRandomChangesDuringReading(t *testing.T) { testRandomChanges(t, false) }
+
+// The same with odd paths in the filelist.
+func TestRandomChangesWithOddPaths(t *testing.T) { testRandomChanges(t, true) }
+
+func testRandomChanges(t *testing.T, odd bool) {
 	sequences := 100
 	if n, err := strconv.Atoi(os.Getenv("SIGILS_SEQUENCES")); err == nil {
 		sequences = n
@@ -222,11 +242,17 @@ func TestRandomChangesDuringReading(t *testing.T) {
 	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
 	first, _ := strconv.Atoi(os.Getenv("SIGILS_FIRST_SEQUENCE"))
 	for seed := first; seed < first+sequences; seed++ {
-		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), rng: rand.New(rand.NewPCG(81, uint64(seed)))}
-		if err := os.Mkdir(filepath.Join(w.dir, "inc"), 0o755); err != nil {
-			t.Fatal(err)
+		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), files: randomFiles, odd: odd, rng: rand.New(rand.NewPCG(81, uint64(seed)))}
+		mkdirT(t, filepath.Join(w.dir, "inc"))
+		if odd {
+			w.files = append(slices.Clone(randomFiles), linkedFile)
+			for _, dir := range []string{"target", "links", "elsewhere/deep"} {
+				mkdirT(t, filepath.Join(w.dir, dir))
+			}
+			symlinkT(t, filepath.Join("..", linkedFile), filepath.Join(w.dir, "links", "e.sv"))
+			symlinkT(t, filepath.Join("elsewhere", "deep"), filepath.Join(w.dir, "link"))
 		}
-		for _, name := range randomFiles {
+		for _, name := range w.files {
 			if w.rng.IntN(8) > 0 {
 				w.write(name)
 			} else {
@@ -259,7 +285,11 @@ func TestRandomChangesDuringReading(t *testing.T) {
 		w.stop()
 
 		fresh := newTestServer()
-		fresh.rebuildIndex(ctx, workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil), nil)
+		freshDiscoverer := workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil)
+		fresh.rebuildIndex(ctx, freshDiscoverer, nil)
+		if freshDiscoverer.FilelistsChanged() {
+			t.Errorf("sequence %d: a filelist looks changed though nothing has touched it since\n%s\nfiles:\n%s", seed, strings.Join(w.log, "\n"), w.texts())
+		}
 		want := w.indexed(fresh)
 		deadline := time.Now().Add(10 * time.Second)
 		for got := w.indexed(s); got != want; got = w.indexed(s) {

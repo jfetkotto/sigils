@@ -54,21 +54,26 @@ const defaultWatchDebounce = 500 * time.Millisecond
 //   - A header that such a scan is the first to reach is watched, and only then
 //     read, as a changed file.
 //
-// Known limitations: a brand-new file that isn't yet referenced by any
-// watched filelist won't be picked up until either the filelist is edited
-// to reference it (which does trigger a full rescan) or the server
-// restarts. A directory that is not there when it would be watched is not
-// watched when it appears. A header that appears earlier in the search order
-// than the one an `include found does not have the includer scanned again. A
-// very large workspace's file set can also exceed the host
+// Known limitations: a brand-new file that isn't yet referenced by any watched
+// filelist won't be picked up until either the filelist is edited to reference
+// it (which does trigger a full rescan) or the server restarts. A directory
+// that is not there when it would be watched is not watched when it appears. A
+// symlink that is made to lead elsewhere goes unnoticed, unless a filelist
+// names the link itself and it led nowhere; the target of a dangling symlink
+// that an include names is not watched. A header that appears earlier in the
+// search order than the one an `include found does not have the includer
+// scanned again. A very large workspace's file set can also exceed the host
 // OS's watch-handle limit (e.g. Linux's inotify instance limit); when that
 // happens, watching degrades to "some files aren't live-reindexed until
 // restart" rather than failing outright. A header that nothing includes any
 // more stays in the index until the workspace is next read, and what a removed
 // file's scan last reported about a header stays until the header or another
 // file that includes it is scanned. On macOS and the BSDs a file that comes and
-// goes within moments may give no event. The macro timer runs beside this, and
-// what it scans just as a file changes or is dropped may be left out of date.
+// goes within moments may give no event, and neither does a new file whose name
+// sorts after that of a dangling symlink in its directory. Where names ignore
+// case, a file named in another case than its own is read but its changes are
+// not noticed. The macro timer runs beside this, and what it scans just as a
+// file changes or is dropped may be left out of date.
 func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string, r *reading) bool {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {

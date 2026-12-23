@@ -565,3 +565,43 @@ func TestFilelistDiscovererFilelistsChanged(t *testing.T) {
 		})
 	}
 }
+
+// Whatever makes a file look changed after each reading, it counts once: until
+// something is done to it, the workspace is not to be read again.
+func TestFilelistsChangedOnceForOneDifference(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.sv")
+	writeFile(t, filepath.Join(dir, "top.f"), "x.sv\n")
+	writeFile(t, path, "module x;\nendmodule\n")
+	d := NewFilelistDiscoverer(Root{Path: dir}, Config{Filelists: []string{"top.f"}}, nil)
+	// Each reading takes x.sv for missing, though it is there.
+	reading := func() bool {
+		t.Helper()
+		if _, err := d.Files(t.Context(), Root{Path: dir}); err != nil {
+			t.Fatal(err)
+		}
+		d.read = append(d.read, readFilelist{name: path})
+		return d.FilelistsChanged()
+	}
+	check := func(what string, want bool) {
+		t.Helper()
+		if got := reading(); got != want {
+			t.Errorf("%s: FilelistsChanged = %v, want %v", what, got, want)
+		}
+	}
+	check("the first time", true)
+	check("untouched", false)
+	check("untouched still", false)
+	writeFile(t, path, "module x; // edited\nendmodule\n")
+	check("rewritten", true)
+	check("untouched after that", false)
+	// Its own size and time are as before.
+	time.Sleep(20 * time.Millisecond) // more than a tick of the clock files are stamped with
+	for _, move := range [][2]string{{path, path + ".away"}, {path + ".away", path}} {
+		if err := os.Rename(move[0], move[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("moved away and back", true)
+	check("untouched after that", false)
+}

@@ -97,7 +97,7 @@ func renameT(t *testing.T, from, to string) {
 	}
 }
 
-func startReading(t *testing.T, s *Server, d *unwatchedDiscoverer) {
+func startReading(t *testing.T, s *Server, d workspace.Discoverer) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
