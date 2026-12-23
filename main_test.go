@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,6 +31,26 @@ func buildBinary(t *testing.T) string {
 		t.Fatalf("go build: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// syncBuffer collects a running server's stderr. os/exec writes to it from a
+// goroutine of its own until Wait returns, and a failing test prints what has
+// arrived by then without waiting for the process.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // rpcClient speaks real Content-Length-framed JSON-RPC 2.0, the same wire
@@ -185,7 +206,7 @@ func TestEndToEndLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {
@@ -531,7 +552,7 @@ func TestEndToEndFilelistWorkspaceWithInclude(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -574,7 +595,7 @@ func TestEndToEndFilelistWorkspaceWithInclude(t *testing.T) {
 	deadline := time.Now().Add(10 * time.Second)
 	for !definitionResolvesTo(defsURI) {
 		if time.Now().After(deadline) {
-			_ = cmd.Process.Kill() // read stderr only once the process can no longer write to it concurrently
+			_ = cmd.Process.Kill()
 			t.Fatalf("goto-definition on bus_t never resolved to defs.svh (indexing/`include resolution), last response: %#v\nstderr:\n%s", lastResp, stderr.String())
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -598,7 +619,9 @@ func TestEndToEndFilelistWorkspaceWithInclude(t *testing.T) {
 
 	// Editing defs.svh on disk and letting the debounced watch cascade
 	// fire should reindex top.sv too -- bus_t going away makes this
-	// directly observable via goto-definition again.
+	// directly observable via goto-definition again. The definition above can
+	// resolve before the server watches the file, so this edit may come before
+	// the watch: the server has to notice it either way.
 	if err := os.WriteFile(defsPath, []byte("// bus_t removed\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -661,7 +684,7 @@ func TestEndToEndDiagnostics(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -767,7 +790,7 @@ func TestExitWithoutShutdownYieldsNonZeroExitCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stderr bytes.Buffer
+	var stderr syncBuffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Start(); err != nil {

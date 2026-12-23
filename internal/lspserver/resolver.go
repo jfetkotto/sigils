@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jfetkotto/sigils/internal/sv"
@@ -25,6 +26,9 @@ type includeCache struct {
 	mu       sync.RWMutex
 	resolved map[includeKey]foundInclude
 	files    map[string]cachedFile
+	// stamps, if set, is told of each header read, for the reading of the
+	// workspace now running.
+	stamps atomic.Pointer[readStamps]
 
 	// Replaced in tests.
 	now      func() time.Time
@@ -91,6 +95,7 @@ func (c *includeCache) read(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.stamps.Load().note(path, info)
 	c.mu.RLock()
 	f, ok := c.files[path]
 	c.mu.RUnlock()

@@ -33,10 +33,12 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 }
 
 // discovery is what discover found: the source files, and whether the
-// workspace's roots could be listed at all.
+// workspace's roots could be listed at all. stamps is filled in as the files
+// are read.
 type discovery struct {
-	files []workspace.SourceFile
-	ok    bool
+	files  []workspace.SourceFile
+	ok     bool
+	stamps *readStamps
 }
 
 // discover lists the workspace's source files. It reads the filelists but not
@@ -47,7 +49,7 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 	roots, err := discoverer.Roots(ctx)
 	if err != nil {
 		s.log.Warningf("indexing: could not list workspace roots: %s", err)
-		return discovery{}
+		return discovery{stamps: newReadStamps()}
 	}
 
 	var all []workspace.SourceFile
@@ -59,7 +61,7 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 		}
 		all = append(all, files...)
 	}
-	return discovery{files: all, ok: true}
+	return discovery{files: all, ok: true, stamps: newReadStamps()}
 }
 
 // applyDiscovery is the part of buildIndex that changes the index: it sets up
@@ -70,6 +72,7 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		return nil
 	}
 	all := found.files
+	s.includes.stamps.Store(found.stamps) // before anything scans with this reading's configuration
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 		s.includes.Invalidate()
@@ -112,6 +115,7 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 	forEachParallel(ctx, len(all), func(i int) {
 		file := all[i]
 		uri := pathToURI(file.LogicalPath)
+		found.stamps.noteFile(file)
 		// The live editor buffer is authoritative while open (same
 		// reasoning as syncFromDisk/removeStaleFiles) -- but this rebuild
 		// pass can be running because a filelist edit just changed the
@@ -329,7 +333,10 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 				filelists = fp.VisitedFilelists()
 			}
 
-			if !s.watchFiles(ctx, files, filelists) {
+			missed := func() ([]workspace.SourceFile, bool) {
+				return s.changedSinceRead(ctx, discoverer, found.stamps, files)
+			}
+			if !s.watchFiles(ctx, files, filelists, missed) {
 				return
 			}
 		}
@@ -351,7 +358,7 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 // only part that changes the index.
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
 	files := s.applyDiscovery(ctx, discoverer, found)
-	files = append(files, s.scanIncludeDiscoveredFiles(ctx, files)...)
+	files = append(files, s.scanIncludeDiscoveredFiles(ctx, files, found.stamps)...)
 
 	current := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -380,7 +387,7 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 // reconciliation runs) -- using the latter would make an include-discovered
 // file "sticky" forever once found once, even after nothing includes it
 // anymore.
-func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile) []workspace.SourceFile {
+func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile, stamps *readStamps) []workspace.SourceFile {
 	known := make(map[string]bool, len(discovered))
 	for _, f := range discovered {
 		known[pathToURI(f.LogicalPath)] = true
@@ -410,6 +417,7 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		if err != nil {
 			return
 		}
+		stamps.noteFile(workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
 		// Same "buffer text, but still re-scanned through SetFile"
 		// treatment as buildIndex -- an `include d file can also be
 		// directly open in the editor, and this pass's resolver/macro

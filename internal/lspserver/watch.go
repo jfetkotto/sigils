@@ -40,6 +40,11 @@ const defaultWatchDebounce = 500 * time.Millisecond
 // re-read per touched source file, or one rebuild if any filelist was
 // touched.
 //
+// A change made after a file was read and before its directory is watched
+// produces no event. missed, if not nil, is called once everything is watched
+// and reports such changes (the source files, and whether a filelist is among
+// them); they are then handled as if their events had arrived.
+//
 // Known limitations: a brand-new file that isn't yet referenced by any
 // watched filelist won't be picked up until either the filelist is edited
 // to reference it (which does trigger a full rescan) or the server
@@ -47,7 +52,7 @@ const defaultWatchDebounce = 500 * time.Millisecond
 // OS's watch-handle limit (e.g. Linux's inotify instance limit); when that
 // happens, watching degrades to "some files aren't live-reindexed until
 // restart" rather than failing outright.
-func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string) bool {
+func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string, missed func() ([]workspace.SourceFile, bool)) bool {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		s.log.Warningf("file watching: could not start: %s", err)
@@ -96,6 +101,17 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 	}()
 	pending := make(map[string]string) // resolved event path -> logical path
 	rebuildPending := false
+	if missed != nil {
+		var files []workspace.SourceFile
+		files, rebuildPending = missed()
+		for _, f := range files {
+			pending[f.ResolvedPath] = f.LogicalPath
+		}
+		if len(files) > 0 || rebuildPending {
+			s.log.Infof("%d source file(s) changed on disk while the workspace was read (filelist changed: %t); catching up shortly", len(files), rebuildPending)
+			armTimer()
+		}
+	}
 
 	for {
 		select {

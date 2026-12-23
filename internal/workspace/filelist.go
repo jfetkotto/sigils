@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -41,6 +42,7 @@ type FilelistDiscoverer struct {
 
 	mu          sync.Mutex
 	visited     []string          // resolved paths of every filelist opened during the last Files() call
+	read        []readFilelist    // how each filelist stood on disk when the last Files() call read it
 	includeDirs []string          // +incdir+ directories captured during the last Files() call, in first-seen order
 	defines     map[string]string // +define+ names captured during the last Files() call ("" value = defined with no replacement text)
 }
@@ -80,7 +82,7 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 	for p := range st.seenFilelists {
 		visited = append(visited, p)
 	}
-	files := st.files
+	files, read := st.files, st.read
 
 	// Each reference filelist is walked with a state of its own, so its
 	// defines and include directories stay with its files. A file the main
@@ -98,6 +100,7 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 				visited = append(visited, p)
 			}
 		}
+		read = append(read, ref.read...)
 		for _, f := range ref.files {
 			if seen[f.ResolvedPath] {
 				continue
@@ -110,6 +113,7 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 
 	d.mu.Lock()
 	d.visited = visited
+	d.read = read
 	d.includeDirs = st.includeDirs
 	d.defines = st.defines
 	d.mu.Unlock()
@@ -149,6 +153,7 @@ func (d *FilelistDiscoverer) Defines() map[string]string {
 // +incdir+/+define+ capture through alongside the file/filelist dedup sets.
 type discoveryState struct {
 	seenFilelists   map[string]bool
+	read            []readFilelist
 	seenSources     map[string]bool
 	seenIncludeDirs map[string]bool
 	includeDirs     []string
@@ -163,6 +168,46 @@ func (d *FilelistDiscoverer) VisitedFilelists() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return slices.Clone(d.visited)
+}
+
+// readFilelist is how the filelist at a resolved path stood on disk just
+// before it was read (see StatOrNil).
+type readFilelist struct {
+	path string
+	info fs.FileInfo
+}
+
+// FilelistsChanged implements FilelistChecker.
+func (d *FilelistDiscoverer) FilelistsChanged() bool {
+	d.mu.Lock()
+	read := d.read
+	d.mu.Unlock()
+	return slices.ContainsFunc(read, func(r readFilelist) bool {
+		return !SameOnDisk(r.info, StatOrNil(r.path))
+	})
+}
+
+// StatOrNil returns path's file info, or nil if there is none to be had, for
+// SameOnDisk to compare.
+func StatOrNil(path string) fs.FileInfo {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// SameOnDisk reports whether two results of StatOrNil for one path show the
+// same size and modification time, or no file both times. The inode is left
+// out because some network filesystems do not keep it stable, and a filelist
+// that always looked changed would have the workspace read again without end.
+// A rewrite that keeps the size, within one tick of the filesystem's clock,
+// goes unnoticed.
+func SameOnDisk(was, now fs.FileInfo) bool {
+	if was == nil || now == nil {
+		return was == nil && now == nil
+	}
+	return was.Size() == now.Size() && was.ModTime().Equal(now.ModTime())
 }
 
 func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discoveryState) {
@@ -180,6 +225,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 	}
 	st.seenFilelists[resolved] = true
 
+	st.read = append(st.read, readFilelist{resolved, StatOrNil(resolved)})
 	f, err := os.Open(resolved)
 	if err != nil {
 		d.warnf("could not open filelist %s: %s", path, err)

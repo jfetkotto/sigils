@@ -123,6 +123,13 @@ Diagnostics:
   svparse's own limits (instances, depth, generate iterations) bound a runaway
   design.
 
+Reading and watching the workspace:
+
+- Files are read before they are watched, so one changed in between gives no
+  event. Each reading stamps a file before first reading it (`readStamps`), and
+  `watchFiles` compares the stamps once the watch is in place. Anything new
+  that is read and watched has to be stamped too.
+
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see
 such a change part way through. Index methods each lock for themselves.

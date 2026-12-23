@@ -60,7 +60,7 @@ func runWatchFiles(s *Server, ctx context.Context, sourceFiles []workspace.Sourc
 	var once sync.Once
 	s.watchArmed = func() { once.Do(func() { close(armed) }) }
 	done := make(chan bool, 1)
-	go func() { done <- s.watchFiles(ctx, sourceFiles, filelistPaths) }()
+	go func() { done <- s.watchFiles(ctx, sourceFiles, filelistPaths, nil) }()
 	select {
 	case <-armed:
 	case <-time.After(5 * time.Second):
