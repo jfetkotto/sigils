@@ -103,6 +103,10 @@ Diagnostics:
   `endIndexing`): over a partly read index it reports modules and names as
   missing that are only not read yet. What changed meanwhile is kept, and
   `endIndexing` schedules the pass.
+- No syntax errors are shown before the first reading has set up the
+  workspace's include directories and macros (`holdSyntax` to
+  `releaseSyntax`): a file parsed without them reports errors it does not
+  have.
 - A pass has no wall-clock limit, since one would make what a file shows
   depend on how fast it ran. Only an edit ends it early; svparse's own limits
   (instances, depth, generate iterations) bound a runaway design.

@@ -32,6 +32,7 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	roots, err := discoverer.Roots(ctx)
 	if err != nil {
 		s.log.Warningf("indexing: could not list workspace roots: %s", err)
+		s.releaseSyntax(nil)
 		return nil
 	}
 
@@ -74,6 +75,14 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	// before they are scanned.
 	s.shareMacros(discoverer, all)
 
+	// The scan below reads every discovered file again; whatever else was
+	// opened before now is scanned again by releaseSyntax.
+	discovered := make(map[string]bool, len(all))
+	for _, file := range all {
+		discovered[pathToURI(file.LogicalPath)] = true
+	}
+	s.releaseSyntax(discovered)
+
 	// Reading and scanning are then per-file independent, so fan out across
 	// the CPUs -- on a company-sized workspace a serial scan makes startup
 	// noticeably slow. On cancellation the returned file list can exceed
@@ -111,6 +120,55 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 		s.log.Infof("indexed %d source file(s)", indexed.Load())
 	}
 	return all
+}
+
+// holdSyntax holds back the syntax errors of every file until the first
+// reading of the workspace has set up its include directories and macros. A
+// file opened before then is parsed without them, so an `include it names
+// cannot be found and what that header defines is missing: errors that the
+// file would not show had it been opened a moment later. Later readings change
+// a configuration that is already in place, and hold nothing.
+func (s *Server) holdSyntax() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.scanConfigured && s.syntaxHeld == nil {
+		s.syntaxHeld = make(map[string]bool)
+	}
+}
+
+// holdSyntaxOf reports whether uri's diagnostics are held, and if so records
+// it for releaseSyntax.
+func (s *Server) holdSyntaxOf(uri string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.syntaxHeld == nil {
+		return false
+	}
+	s.syntaxHeld[uri] = true
+	return true
+}
+
+// releaseSyntax ends the hold once the include directories and macros are in
+// place. Every held file the caller does not scan again itself (rescanned) is
+// brought up to date here: an open document is scanned again, since its last
+// scan lacked the configuration, and any other file has its diagnostics
+// published. Without this an open file that the workspace does not name would
+// keep the errors of that first scan until it is next edited.
+func (s *Server) releaseSyntax(rescanned map[string]bool) {
+	s.mu.Lock()
+	held := s.syntaxHeld
+	s.syntaxHeld, s.scanConfigured = nil, true
+	s.mu.Unlock()
+	var publish []string
+	for uri := range held {
+		if rescanned[uri] {
+			continue
+		}
+		if !s.scanOpenBuffer(uri) {
+			publish = append(publish, uri)
+		}
+	}
+	s.publish(publish)
 }
 
 // forEachParallel calls fn(i) for every i in [0, n), spread across
@@ -155,6 +213,7 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // first is begun before indexAndWatch returns, so the caller has closed the
 // gate before it handles another message.
 func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
+	s.holdSyntax()
 	s.beginIndexing()
 	go func() {
 		var prev map[string]bool

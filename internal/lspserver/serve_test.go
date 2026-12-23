@@ -162,12 +162,15 @@ endmodule
 		})
 	})
 	// The workspace is reread meanwhile, as after a filelist edit: the
-	// diagnostics pass is held back and let go again.
+	// diagnostics pass is held back and let go again. The first reading also
+	// holds syntax errors back until its configuration is in place.
 	reads := 0
 	run(func() {
 		reads++
+		s.holdSyntax()
 		s.beginIndexing()
 		s.publishDiagnostics(s.index.SetFile("file:///other.sv", fmt.Sprintf("module other; // %d\nendmodule\n", reads)))
+		s.releaseSyntax(nil)
 		s.endIndexing()
 	})
 	// A file on disk is closed and opened again, mostly as it was scanned
