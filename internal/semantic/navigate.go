@@ -349,7 +349,7 @@ func (w *navWalker) Visit(n ast.Node) ast.Visitor {
 	switch n := n.(type) {
 	case *ast.Ident:
 		if len(n.Name) > 0 && n.Name[0] != '$' {
-			w.use(n.Pos(), n.Name, w.resolve(n.Name))
+			w.use(n.Pos(), n.Name, w.resolve(n.Name, n.Pos()))
 		}
 	case *ast.ScopedName:
 		w.scoped(n)
@@ -389,12 +389,15 @@ func (w *navWalker) use(p ast.Position, name string, sym any) {
 	w.b.add(nameLocation(p, name), sym, false)
 }
 
-// resolve finds what a plain name denotes from the current scope: a symbol, or
-// a definition when no scope declares it (a module, interface, program or
-// package used as a name). nil if it is neither; the result is never a typed
-// nil, so it can be tested against nil.
-func (w *navWalker) resolve(name string) any {
-	if sym := w.scope.Lookup(name).Symbol; sym != nil {
+// resolve finds what a plain name written at at denotes from the current
+// scope: a symbol, or a definition when no scope declares it (a module,
+// interface, program or package used as a name). nil if it is neither; the
+// result is never a typed nil, so it can be tested against nil. The lookup is
+// by position, as svparse binds the name: a typedef, class or type parameter
+// declared below the reference is not yet visible there (LRM 6.18, 26.3), so
+// the name goes to one further out, as the model's diagnostics have it.
+func (w *navWalker) resolve(name string, at ast.Position) any {
+	if sym := w.scope.LookupAt(name, at).Symbol; sym != nil {
 		return sym
 	}
 	if def, ok := w.b.s.comp.Lookup(name); ok {
@@ -415,7 +418,7 @@ func (w *navWalker) scoped(e *ast.ScopedName) {
 	p := e.Pos() // the scope part is an Ident of its own, recorded when walked
 	last := path[len(path)-1]
 	if p.EndLine == p.Line && p.EndCharacter >= utf16Len(last) {
-		if sym := w.scope.LookupQualified(path).Symbol; sym != nil {
+		if sym := w.scope.LookupQualifiedAt(path, p).Symbol; sym != nil {
 			at := p
 			at.Character = p.EndCharacter - utf16Len(last)
 			w.use(at, last, sym)
@@ -433,7 +436,7 @@ func (w *navWalker) typeName(t *ast.Type) {
 		return
 	}
 	if t.PackageQualifier == "" {
-		w.use(t.Pos(), t.Name, w.resolve(t.Name))
+		w.use(t.Pos(), t.Name, w.resolve(t.Name, t.Pos()))
 		return
 	}
 	// "pkg::name_t" is written without spaces in practice; a type spelt any
@@ -443,8 +446,8 @@ func (w *navWalker) typeName(t *ast.Type) {
 		return
 	}
 	p := t.Pos()
-	w.use(p, path[0], w.resolve(path[0]))
-	if sym := w.scope.LookupQualified(append(path, t.Name)).Symbol; sym != nil {
+	w.use(p, path[0], w.resolve(path[0], p))
+	if sym := w.scope.LookupQualifiedAt(append(path, t.Name), p).Symbol; sym != nil {
 		at := p
 		at.Character += utf16Len(path[0]) + 2
 		w.use(at, t.Name, sym)
@@ -500,7 +503,7 @@ func (w *navWalker) instantiation(in *ast.Instantiation) {
 	m := w.b.s.model
 	def, ok := w.b.s.comp.Lookup(in.ModuleType)
 	if !ok {
-		w.use(in.Pos(), in.ModuleType, w.resolve(in.ModuleType))
+		w.use(in.Pos(), in.ModuleType, w.resolve(in.ModuleType, in.Pos()))
 		return
 	}
 	w.use(in.Pos(), in.ModuleType, def)
