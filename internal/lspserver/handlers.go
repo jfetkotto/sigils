@@ -175,7 +175,8 @@ func (s *Server) SetTrace(_ *glsp.Context, params *protocol.SetTraceParams) erro
 }
 
 // TextDocumentDidOpen stores the opened buffer and, for a file:// URI,
-// indexes its text in place of whatever was scanned from disk.
+// indexes its text in place of whatever was scanned from disk (see
+// rescanUnlessCurrent).
 func (s *Server) TextDocumentDidOpen(_ *glsp.Context, params *protocol.DidOpenTextDocumentParams) error {
 	doc := params.TextDocument
 	s.docs.Open(document.URI(doc.URI), doc.LanguageID, doc.Version, doc.Text)
@@ -183,8 +184,7 @@ func (s *Server) TextDocumentDidOpen(_ *glsp.Context, params *protocol.DidOpenTe
 	// completion work in that buffer; the workspace index takes only real
 	// files -- see isFileURI.
 	if isFileURI(doc.URI) {
-		s.publishDiagnostics(s.index.SetFile(doc.URI, doc.Text))
-		s.rescanIncluder(doc.URI)
+		s.rescanUnlessCurrent(doc.URI, doc.Text)
 	}
 	s.log.Infof("opened %s", doc.URI)
 	return nil
@@ -247,9 +247,32 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 		// removes a file no longer on disk.
 		return nil
 	}
-	s.publishDiagnostics(s.index.SetFile(string(uri), string(data)))
-	s.rescanIncluder(string(uri))
+	s.rescanUnlessCurrent(string(uri), string(data))
 	return nil
+}
+
+// rescanUnlessCurrent indexes text as uri, and scans again the file of the
+// unit that includes it, unless the index already holds what that scan would
+// give (see sv.Index.ScanIsCurrent). Opening or closing a file usually leaves
+// its text as it was, and a scan of the same text would still start a new tree
+// generation, for which the semantic pass elaborates the whole design again.
+// Its diagnostics are still published, which sends nothing unless the client
+// lacks them: a reference file's are shown only while it is open.
+//
+// The includer is left alone too: it read uri's text from the buffer or the
+// disk, which agree with uri's last scan when that is current, and a rescan
+// scheduleIncluder has waiting still runs. A file whose entries another
+// file's scan has written since its own is never current, which is the usual
+// case for a header that a file of the unit includes; a header holding only
+// macros, for which that scan may write nothing, can be.
+func (s *Server) rescanUnlessCurrent(uri, text string) {
+	if s.index.ScanIsCurrent(uri, text) {
+		shown, _ := s.shownAndDesign([]string{uri})
+		s.publish(shown)
+		return
+	}
+	s.publishDiagnostics(s.index.SetFile(uri, text))
+	s.rescanIncluder(uri)
 }
 
 // TextDocumentDefinition resolves the identifier under the cursor. With the

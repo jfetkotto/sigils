@@ -100,8 +100,25 @@ func TestOpenDuringIndexingGetsNoProvisionalDiagnostics(t *testing.T) {
 		close(d.release)
 		h.wait(t) // the pass endIndexing schedules
 		if !early {
+			// The text is what the index read from disk, so opening it
+			// changes nothing and runs no pass: what the pass above
+			// published stands. The debounce is long enough that a timer
+			// the open armed is still waiting when it is looked at.
+			h.s.mu.Lock()
+			h.s.semanticDebounce = time.Hour
+			h.s.mu.Unlock()
+			gen := h.s.index.ASTGeneration()
 			openText(t, h.s, uri, top)
-			h.wait(t)
+			if got := h.s.index.ASTGeneration(); got != gen {
+				t.Errorf("opening the text read from disk moved the generation from %d to %d", gen, got)
+			}
+			h.s.mu.Lock()
+			armed := h.s.semTimer != nil && h.s.semTimer.Stop()
+			marked := h.s.semDirty[uri]
+			h.s.mu.Unlock()
+			if armed || marked {
+				t.Errorf("opening the text read from disk scheduled a semantic pass (timer armed %v, marked %v)", armed, marked)
+			}
 		}
 
 		mu.Lock()

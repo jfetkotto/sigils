@@ -299,6 +299,13 @@ type Index struct {
 	// scopes holds the files that are scanned under macros and include
 	// directories of their own, and the reference files -- see FileScope.
 	scopes map[string]FileScope
+	// settings counts changes to resolverFactory, initialMacros, scopes and
+	// the compilation unit, so ScanIsCurrent can tell that a file's last scan
+	// was made under others.
+	settings uint64
+	// lastScan[uri] is what uri's own last scan read (see ScanIsCurrent).
+	// It goes when another file's scan writes uri's entries.
+	lastScan map[string]scanInputs
 
 	// asts[uri] is the parse tree of uri's own last scan, kept so the
 	// semantic layer can analyse the workspace without parsing it a second
@@ -343,6 +350,7 @@ func NewIndex() *Index {
 		asts:               make(map[string]*ast.File),
 		directives:         make(map[string][]preprocessor.Comment),
 		structure:          make(map[string][]Structure),
+		lastScan:           make(map[string]scanInputs),
 	}
 }
 
@@ -480,6 +488,7 @@ func (ix *Index) SetIncludeResolverFactory(factory ResolverFactory) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.resolverFactory = factory
+	ix.settings++
 }
 
 // SetInitialMacros configures the object-like macros (see scan's doc
@@ -490,6 +499,7 @@ func (ix *Index) SetInitialMacros(macros map[string]string) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.initialMacros = macros
+	ix.settings++
 }
 
 // FileScope is how one file is scanned when it is not part of the configured
@@ -515,6 +525,7 @@ func (ix *Index) SetFileScope(uri string, scope FileScope) {
 		ix.scopes = map[string]FileScope{}
 	}
 	ix.scopes[uri] = scope
+	ix.settings++
 }
 
 // ClearFileScopes forgets every SetFileScope, before the workspace is
@@ -523,6 +534,7 @@ func (ix *Index) ClearFileScopes() {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	ix.scopes = nil
+	ix.settings++
 }
 
 // IsReference reports whether uri is a reference file (see FileScope).
@@ -536,7 +548,8 @@ func (ix *Index) IsReference(uri string) bool {
 // diagnostics, the parse tree, the outline structure, lint suppression
 // directives, imports, instantiation connections, member links and the
 // dependency-graph entry. It bumps the tree generation for a design file,
-// handles the shared unit's macros and file scope, and may call onStale. It
+// handles the shared unit's macros and file scope, records what the scan read
+// (for ScanIsCurrent), and may call onStale. It
 // returns every URI touched (own key set
 // of both declsByURI and diagsByURI -- they can differ, e.g. an `include d
 // file that's entirely malformed has diagnostics but no declarations),
@@ -555,12 +568,14 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	factory := ix.resolverFactory
 	macros := ix.initialMacros
 	scope, scoped := ix.scopes[uri]
+	settings := ix.settings
 	ix.mu.RUnlock()
 	if scoped {
 		factory, macros = scope.IncludeFactory, scope.Macros
 	}
 
 	var resolver IncludeResolver
+	var recorder *recordingResolver
 	opts := preprocessor.Options{InitialMacros: macros}
 	var res ScanResult
 	// inPlace is set for a header that a file of the unit includes: that
@@ -568,9 +583,11 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	// place a header of statements or a piece of a port list parses, so it
 	// alone gives the header (and what it includes) diagnostics.
 	inPlace := false
+	var start *preprocessor.Macros
+	var header, inUnit bool
 	for {
 		ix.mu.RLock()
-		start, header, inUnit := ix.unitStartLocked(uri)
+		start, header, inUnit = ix.unitStartLocked(uri)
 		ix.mu.RUnlock()
 		inPlace = header && inUnit && !scoped
 		if inUnit && !scoped {
@@ -580,7 +597,8 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 			}
 		}
 		if factory != nil {
-			resolver = factory()
+			recorder = &recordingResolver{IncludeResolver: factory()}
+			resolver = recorder
 		}
 		res = scan(uri, text, resolver, opts)
 		ix.mu.RLock()
@@ -697,6 +715,18 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	ix.occNamesByURI[uri] = names
 
 	ix.recordMemberLinksLocked(uri, memberLinks)
+
+	for fileURI := range touched {
+		delete(ix.lastScan, fileURI) // written by uri's scan, not its own
+	}
+	last := scanInputs{text: hashText(text), settings: settings}
+	if !scoped {
+		last.start, last.header, last.inUnit = start, header, inUnit
+	}
+	if recorder != nil {
+		last.includes = recorder.reads
+	}
+	ix.lastScan[uri] = last
 
 	var deps []string
 	if resolver != nil {
@@ -880,6 +910,10 @@ func (ix *Index) RemoveFile(uri string) []string {
 	stale, onStale = ix.forgetMacrosLocked(uri), ix.onStale
 	cleared := ix.removeLocked(uri)
 	ix.syncNamesLocked()
+	delete(ix.lastScan, uri)
+	for _, c := range cleared {
+		delete(ix.lastScan, c)
+	}
 	return append(cleared, uri)
 }
 
