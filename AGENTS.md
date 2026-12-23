@@ -128,7 +128,8 @@ Reading and watching the workspace:
 - Files are read before they are watched, so one changed in between gives no
   event. Each reading stamps a file before first reading it (`readStamps`), and
   `watchFiles` compares the stamps once the watch is in place. Anything new
-  that is read and watched has to be stamped too.
+  that is read and watched has to be stamped too, and a file that has gone by
+  the time it is read is still compared and watched.
 
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see

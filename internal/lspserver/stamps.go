@@ -59,24 +59,31 @@ func (r *readStamps) noteFile(file workspace.SourceFile) {
 }
 
 // changed reports whether file now differs from its stamp. It is false for a
-// file with none, which the reading did not get to.
-func (r *readStamps) changed(file workspace.SourceFile) bool {
+// file with none, which the reading did not get to. A listed file, one that
+// discovery found on disk, has changed if it was gone by the time it was
+// stamped, even if it still is: the index may hold it from an earlier reading.
+func (r *readStamps) changed(file workspace.SourceFile, listed bool) bool {
 	r.mu.RLock()
 	was, ok := r.first[file.LogicalPath]
 	r.mu.RUnlock()
-	return ok && !workspace.SameOnDisk(was, workspace.StatOrNil(file.ResolvedPath))
+	if !ok {
+		return false
+	}
+	return listed && was == nil || !workspace.SameOnDisk(was, workspace.StatOrNil(file.ResolvedPath))
 }
 
 // changedSinceRead returns those of files that have changed on disk since the
-// reading that filled stamps read them, and whether a filelist has. It is
-// asked once they are all watched, so a change is either seen here or produces
-// an event, and ends the recording.
-func (s *Server) changedSinceRead(ctx context.Context, discoverer workspace.Discoverer, stamps *readStamps, files []workspace.SourceFile) ([]workspace.SourceFile, bool) {
+// reading of found read them, and whether a filelist has. files holds found's
+// files and then the headers they include. It is asked once they are all
+// watched, so a change is either seen here or produces an event, and ends the
+// recording. It is asked once for each reading, and only a filelist's change
+// causes another, so a file that stays missing is not handled again and again.
+func (s *Server) changedSinceRead(ctx context.Context, discoverer workspace.Discoverer, found discovery, files []workspace.SourceFile) ([]workspace.SourceFile, bool) {
 	// A second initialize may have begun a reading with stamps of its own.
-	s.includes.stamps.CompareAndSwap(stamps, nil)
+	s.includes.stamps.CompareAndSwap(found.stamps, nil)
 
 	differs := make([]bool, len(files))
-	forEachParallel(ctx, len(files), func(i int) { differs[i] = stamps.changed(files[i]) })
+	forEachParallel(ctx, len(files), func(i int) { differs[i] = found.stamps.changed(files[i], i < len(found.files)) })
 	var changed []workspace.SourceFile
 	for i, file := range files {
 		if differs[i] {

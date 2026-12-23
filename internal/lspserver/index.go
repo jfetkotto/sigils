@@ -99,6 +99,9 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		}
 	}
 
+	// Before shareMacros, which is the first to read them.
+	forEachParallel(ctx, len(all), func(i int) { found.stamps.noteFile(all[i]) })
+
 	// The design's files share macros, which has to be worked out in order
 	// before they are scanned.
 	s.shareMacros(discoverer, all)
@@ -115,7 +118,6 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 	forEachParallel(ctx, len(all), func(i int) {
 		file := all[i]
 		uri := pathToURI(file.LogicalPath)
-		found.stamps.noteFile(file)
 		// The live editor buffer is authoritative while open (same
 		// reasoning as syncFromDisk/removeStaleFiles) -- but this rebuild
 		// pass can be running because a filelist edit just changed the
@@ -334,7 +336,7 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 			}
 
 			missed := func() ([]workspace.SourceFile, bool) {
-				return s.changedSinceRead(ctx, discoverer, found.stamps, files)
+				return s.changedSinceRead(ctx, discoverer, found, files)
 			}
 			if !s.watchFiles(ctx, files, filelists, missed) {
 				return
@@ -358,7 +360,8 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 // only part that changes the index.
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
 	files := s.applyDiscovery(ctx, discoverer, found)
-	files = append(files, s.scanIncludeDiscoveredFiles(ctx, files, found.stamps)...)
+	headers, unread := s.scanIncludeDiscoveredFiles(ctx, files, found.stamps)
+	files = append(files, headers...)
 
 	current := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -366,7 +369,12 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 	}
 	s.removeStaleFiles(prev, current)
 	s.releaseSyntax(current)
-	return files, current
+	// Only now: a header that could not be read has not been scanned, but it
+	// has to be watched, and dropped later if nothing includes it any more.
+	for _, f := range unread {
+		current[pathToURI(f.LogicalPath)] = true
+	}
+	return append(files, unread...), current
 }
 
 // scanIncludeDiscoveredFiles finds every URI discovered's own freshly-
@@ -379,7 +387,10 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 // comment) and no dependency-graph entry for its own includes, if it has
 // any -- both only ever come from a direct scan. Returns SourceFile-shaped
 // entries for them so the caller can fold them into the watched file set,
-// and the returned+discovered union into the staleness check, too.
+// and the returned+discovered union into the staleness check, too. unread
+// holds those that could not be read, as when one is deleted after its includer
+// read it: they are still to be compared with their stamps and watched, or the
+// includer would keep what it read and never hear of the header's return.
 //
 // Deliberately consults IncludesOf (this pass's fresh data), not every URI
 // the index holds declarations for (which can still include a stale entry
@@ -387,7 +398,7 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 // reconciliation runs) -- using the latter would make an include-discovered
 // file "sticky" forever once found once, even after nothing includes it
 // anymore.
-func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile, stamps *readStamps) []workspace.SourceFile {
+func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile, stamps *readStamps) (extra, unread []workspace.SourceFile) {
 	known := make(map[string]bool, len(discovered))
 	for _, f := range discovered {
 		known[pathToURI(f.LogicalPath)] = true
@@ -407,10 +418,10 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		candidates = append(candidates, uri)
 	}
 
-	// scanned[i] is candidates[i]'s path once it has been indexed, and ""
-	// if it wasn't, so the result keeps candidates' order however the
-	// workers interleave.
-	scanned := make([]string, len(candidates))
+	// scanned[i] is candidates[i]'s path once it has been indexed and
+	// failed[i] its path if it could not be read, "" otherwise, so the results
+	// keep candidates' order however the workers interleave.
+	scanned, failed := make([]string, len(candidates)), make([]string, len(candidates))
 	forEachParallel(ctx, len(candidates), func(i int) {
 		uri := candidates[i]
 		path, err := uriToPath(uri)
@@ -429,19 +440,22 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		data, err := os.ReadFile(path)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s (discovered via `include): %s", path, err)
+			failed[i] = path
 			return
 		}
 		s.publishDiagnostics(s.index.SetFile(uri, string(data)))
 		scanned[i] = path
 	})
 
-	var extra []workspace.SourceFile
-	for _, path := range scanned {
-		if path != "" {
+	for i := range candidates {
+		if path := scanned[i]; path != "" {
 			extra = append(extra, workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
 		}
+		if path := failed[i]; path != "" {
+			unread = append(unread, workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
+		}
 	}
-	return extra
+	return extra, unread
 }
 
 // scanOpenBuffer indexes an open document's live text, retrying if an edit
