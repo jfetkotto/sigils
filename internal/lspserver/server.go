@@ -88,6 +88,10 @@ type Server struct {
 	// that has happened; both guarded by mu.
 	semGaveUpGen   uint64
 	semGaveUpShown bool
+	// semLimit is the time limit of a pass, and semLimitSource says where it
+	// came from, for the message that a pass was given up; guarded by mu.
+	semLimit       time.Duration
+	semLimitSource string
 	// indexing counts the readings of the workspace now running (see
 	// beginIndexing); guarded by mu. No semantic pass starts while it is not
 	// zero.

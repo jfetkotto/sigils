@@ -128,7 +128,7 @@ func newLimitedService(t *testing.T, took time.Duration) *limitedService {
 		}
 		return elab.Elaborate(ctx, c, o)
 	}
-	l.SetPassLimits(PassLimits{Notice: 10 * time.Second, Slow: func(time.Duration) { l.notices.Add(1) }, Abandon: 5 * time.Minute})
+	l.SetPassLimits(PassLimits{Notice: 10 * time.Second, Slow: func(time.Duration) { l.notices.Add(1) }, Abandon: 30 * time.Second})
 	return l
 }
 
@@ -154,8 +154,8 @@ func TestPassPastTheLimitIsGivenUp(t *testing.T) {
 				if byFile, g := tc.run(s.Service); byFile != nil || g != 0 {
 					t.Fatalf("a pass past the limit answered: %v, %d", byFile, g)
 				}
-				if took := time.Since(start); took != 5*time.Minute {
-					t.Errorf("the pass was given up after %v, want 5m", took)
+				if took := time.Since(start); took != 30*time.Second {
+					t.Errorf("the pass was given up after %v, want 30s", took)
 				}
 				if s.checker.design != nil || s.checker.diagsOK {
 					t.Error("a pass given up kept its design or its diagnostics")
@@ -187,7 +187,7 @@ func TestPassInsideTheLimitIsUnchanged(t *testing.T) {
 	for _, tc := range []struct {
 		took    time.Duration
 		notices int32
-	}{{4 * time.Minute, 1}, {time.Second, 0}} {
+	}{{20 * time.Second, 1}, {time.Second, 0}} {
 		synctest.Test(t, func(t *testing.T) {
 			s := newLimitedService(t, tc.took)
 			byFile, g := s.Diagnostics()

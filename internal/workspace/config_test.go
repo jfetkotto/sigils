@@ -95,7 +95,7 @@ func TestCheckAssignmentsIsOptIn(t *testing.T) {
 	}
 }
 
-// semanticTimeLimit is a duration, five minutes when absent; "0" is no limit,
+// semanticTimeLimit is a duration, 30 seconds when absent; "0" is no limit,
 // and a value that does not parse or is negative is an error beside the
 // default, without spoiling the rest of the file.
 func TestSemanticTimeLimit(t *testing.T) {
@@ -104,13 +104,13 @@ func TestSemanticTimeLimit(t *testing.T) {
 		want time.Duration
 		bad  bool
 	}{
-		{"", 5 * time.Minute, false},
+		{"", 30 * time.Second, false},
 		{"semanticTimeLimit: 90s\n", 90 * time.Second, false},
 		{"semanticTimeLimit: 1h\n", time.Hour, false},
 		{"semanticTimeLimit: 0\n", 0, false},
-		{"semanticTimeLimit: 300\n", 5 * time.Minute, true},
-		{"semanticTimeLimit: -1m\n", 5 * time.Minute, true},
-		{"semanticTimeLimit: soon\n", 5 * time.Minute, true},
+		{"semanticTimeLimit: 300\n", 30 * time.Second, true},
+		{"semanticTimeLimit: -1m\n", 30 * time.Second, true},
+		{"semanticTimeLimit: soon\n", 30 * time.Second, true},
 	} {
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, ConfigFileName), []byte("checkAssignments: true\n"+tc.yaml), 0o644); err != nil {

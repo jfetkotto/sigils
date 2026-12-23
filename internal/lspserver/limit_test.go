@@ -169,3 +169,46 @@ func TestPassPastTheTimeLimit(t *testing.T) {
 		})
 	}
 }
+
+// The message that a pass was given up names the limit that applied and
+// where it came from, and how to raise it or turn it off.
+func TestGiveUpMessageNamesTheLimit(t *testing.T) {
+	str := func(v string) *string { return &v }
+	def, _ := workspace.Config{}.SemanticTimeLimitValue()
+	for _, tc := range []struct {
+		name  string
+		cfg   workspace.Config
+		limit string
+		from  string
+	}{
+		{"default", workspace.Config{}, def.String(), "(the default limit)"},
+		{"workspace", workspace.Config{SemanticTimeLimit: str("1m")}, "1m0s", "(semanticTimeLimit in .sigils.yaml)"},
+		{"invalid", workspace.Config{SemanticTimeLimit: str("soon")}, def.String(), "(the default limit, as semanticTimeLimit in .sigils.yaml is not a duration)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := newLimitHarness(t)
+				h.s.setPassLimit(tc.cfg)
+				h.slow.Store(int64(time.Hour))
+				openText(t, h.s, "file:///m.sv", inputDriven)
+				<-h.done
+				h.msgMu.Lock()
+				var shows []string
+				for _, m := range h.msgs {
+					if strings.HasPrefix(m, "show:") {
+						shows = append(shows, m)
+					}
+				}
+				h.msgMu.Unlock()
+				if len(shows) != 1 {
+					t.Fatalf("%d messages shown, want 1: %q", len(shows), shows)
+				}
+				for _, want := range []string{"longer than " + tc.limit + " " + tc.from, `"semanticTimeLimit: 2m"`, "or 0 for no limit"} {
+					if !strings.Contains(shows[0], want) {
+						t.Errorf("%q does not say %q", shows[0], want)
+					}
+				}
+			})
+		})
+	}
+}

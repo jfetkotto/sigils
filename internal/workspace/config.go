@@ -52,7 +52,7 @@ type Config struct {
 	CarryMacros *bool `yaml:"carryMacros,omitempty"`
 
 	// SemanticTimeLimit is how long one semantic diagnostics pass may run
-	// before it is given up, as a Go duration ("5m", "90s"); "0" is no limit.
+	// before it is given up, as a Go duration ("30s", "2m"); "0" is no limit.
 	// A pass given up publishes nothing and keeps the diagnostics already
 	// shown, so the limit never decides what is reported, only whether a
 	// design too slow to check is checked again before the workspace changes.
@@ -117,10 +117,11 @@ func (c Config) LintEnabled() bool {
 }
 
 // DefaultSemanticTimeLimit is the SemanticTimeLimit of a workspace that sets
-// none: generous, since a pass that ends early shows nothing, but bounded, so
-// that a design whose elaboration runs for an hour does not hold a processor
-// for that hour with nothing to show for it.
-const DefaultSemanticTimeLimit = "5m"
+// none. The slowest full passes measured on real designs finish in a few
+// seconds, so this leaves a wide margin while stopping a runaway design
+// (elaboration that would run for minutes) from holding a processor with
+// nothing to show for it when no edit comes to cancel it.
+const DefaultSemanticTimeLimit = "30s"
 
 // SemanticTimeLimitValue is SemanticTimeLimit as a duration, 0 for no limit.
 // A value that is not a duration, or is negative, is an error, with the
