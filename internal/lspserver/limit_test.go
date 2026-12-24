@@ -16,7 +16,7 @@ import (
 )
 
 // limitHarness is a semantic harness that records every message the client
-// is sent and counts the passes, whose PassHook makes them take slow (a
+// is sent and counts the passes, whose hook makes them take slow (a
 // fake-clock duration) while it is set.
 type limitHarness struct {
 	*semanticHarness
