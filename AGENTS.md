@@ -123,6 +123,37 @@ Diagnostics:
   svparse's own limits (instances, depth, generate iterations) bound a runaway
   design.
 
+Reading and watching the workspace:
+
+Once the watch has caught up, the index should match what a fresh server would
+build from the same files, whatever was deleted, rewritten or moved during the
+reading. The `TestRandomChanges` tests compare the two; the known exceptions are
+listed there and at `watchFiles`. It rests on these rules:
+
+- Files are read before they are watched, so one changed in between gives no
+  event. A reading stamps each file before first reading it and notes each read
+  that fails (`readStamps`), and `watchFiles` compares the files with that once
+  the watch is in place. Anything new that is read and watched needs both.
+- A filelist, or a source file one names, that is not there is recorded and
+  watched like the rest, and the workspace is read again when it appears, also
+  as the target of a dangling symlink that a filelist names. While a filelist is
+  missing its last text stands in for it, so its files stay; they go when no
+  filelist names it any more. One that is there but cannot be read is tried again
+  until it can be, at growing intervals.
+- An `include` that does not resolve is remembered (`sv.Index.Misses`), and
+  its file is scanned again when a file it may mean appears (`headerWatch`).
+- Every scan goes through `sv.Index.SetFile`, which reports a file whose includes
+  changed (`OnIncludes`), so a header is watched whichever scan reached it: the
+  watcher's, an edit's or the macro timer's.
+- Whatever starts being watched later is watched first and read after.
+- `Server.syncMu` keeps the readings, the watcher's batches and the macro timer's
+  refresh apart, or one could write what it read before another did. No message
+  handler may take it.
+- Something that stays missing is looked for once, and must never look changed.
+  Compare a file by looking up the same name in the same way as when it was
+  read (`lookUp`), never by a path worked out from it: cleaning a path with
+  `..` can lead to another file.
+
 Not covered by the dispatcher: the file watcher, the macro timer and
 workspace indexing change the index in the background, so a request can see
 such a change part way through. Index methods each lock for themselves.

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/jfetkotto/sigils/internal/sv"
@@ -25,6 +26,9 @@ type includeCache struct {
 	mu       sync.RWMutex
 	resolved map[includeKey]foundInclude
 	files    map[string]cachedFile
+	// stamps, if set, is told of each header read, for the reading of the
+	// workspace now running.
+	stamps atomic.Pointer[readStamps]
 
 	// Replaced in tests.
 	now      func() time.Time
@@ -91,6 +95,7 @@ func (c *includeCache) read(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	c.stamps.Load().note(path, info)
 	c.mu.RLock()
 	f, ok := c.files[path]
 	c.mu.RUnlock()
@@ -215,23 +220,10 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 		}
 	}
 
-	candidates := make([]string, 0, 1+len(r.incdirs))
-	candidates = append(candidates, filepath.Dir(fromPath))
-	candidates = append(candidates, r.incdirs...)
-
-	var tried []string
-	for _, dir := range candidates {
-		candidate := includedPath
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(dir, includedPath)
-		}
-		tried = append(tried, candidate)
-
+	candidates := includeCandidates(includedPath, fromPath, r.incdirs)
+	for _, candidate := range candidates {
 		text, readErr := r.read(candidate)
 		if readErr != nil {
-			if filepath.IsAbs(includedPath) {
-				break // an absolute path has exactly one candidate to try
-			}
 			continue
 		}
 
@@ -255,7 +247,21 @@ func (r *includeResolver) Resolve(includedPath, fromFile string) (text, resolved
 		return text, uri, nil
 	}
 
-	return "", "", fmt.Errorf("could not find %q (tried: %v)", includedPath, tried)
+	return "", "", fmt.Errorf("could not find %q (tried: %v)", includedPath, candidates)
+}
+
+// includeCandidates returns the paths an `include of includedPath written in
+// the file at fromPath is looked for at, in order.
+func includeCandidates(includedPath, fromPath string, incdirs []string) []string {
+	if filepath.IsAbs(includedPath) {
+		return []string{includedPath}
+	}
+	candidates := make([]string, 0, 1+len(incdirs))
+	candidates = append(candidates, filepath.Join(filepath.Dir(fromPath), includedPath))
+	for _, dir := range incdirs {
+		candidates = append(candidates, filepath.Join(dir, includedPath))
+	}
+	return candidates
 }
 
 func (r *includeResolver) remember(key includeKey, uri, text string) {

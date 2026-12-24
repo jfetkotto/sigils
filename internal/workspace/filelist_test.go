@@ -524,3 +524,86 @@ func TestFilelistDiscovererReferenceFilelistsKeepTheirOwnDefines(t *testing.T) {
 		t.Errorf("reference filelists must be watched too, visited %v", visited)
 	}
 }
+
+func TestFilelistDiscovererFilelistsChanged(t *testing.T) {
+	cases := []struct {
+		name   string
+		change func(t *testing.T, root string)
+		want   bool
+	}{
+		{"nothing", func(*testing.T, string) {}, false},
+		{"a source file", func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "a.sv"), "module a2; endmodule") }, false},
+		{"a nested filelist", func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "nested.f"), "a.sv\nb.sv\n") }, true},
+		{"a reference filelist", func(t *testing.T, root string) { writeFile(t, filepath.Join(root, "ref.f"), "b.sv\na.sv\n") }, true},
+		{"a removed filelist", func(t *testing.T, root string) {
+			if err := os.Remove(filepath.Join(root, "nested.f")); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFile(t, filepath.Join(root, "top.f"), "nested.f\nunreadable.f\n")
+			writeFile(t, filepath.Join(root, "nested.f"), "a.sv\n")
+			writeFile(t, filepath.Join(root, "ref.f"), "b.sv\n")
+			writeFile(t, filepath.Join(root, "a.sv"), "module a; endmodule")
+			writeFile(t, filepath.Join(root, "b.sv"), "module b; endmodule")
+			// One that is there but cannot be read is not a change: its
+			// caller would read the workspace again without end.
+			if err := os.Mkdir(filepath.Join(root, "unreadable.f"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			d := NewFilelistDiscoverer(Root{Path: root}, Config{Filelists: []string{"top.f"}, ReferenceFilelists: []string{"ref.f"}}, nil)
+			if _, err := d.Files(context.Background(), Root{Path: root}); err != nil {
+				t.Fatal(err)
+			}
+			c.change(t, root)
+			if got := d.FilelistsChanged(); got != c.want {
+				t.Errorf("FilelistsChanged = %t, want %t", got, c.want)
+			}
+		})
+	}
+}
+
+// Whatever makes a file look changed after each reading, it counts once: until
+// something is done to it, the workspace is not to be read again.
+func TestFilelistsChangedOnceForOneDifference(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.sv")
+	writeFile(t, filepath.Join(dir, "top.f"), "x.sv\n")
+	writeFile(t, path, "module x;\nendmodule\n")
+	d := NewFilelistDiscoverer(Root{Path: dir}, Config{Filelists: []string{"top.f"}}, nil)
+	// Each reading takes x.sv for missing, though it is there.
+	reading := func() bool {
+		t.Helper()
+		if _, err := d.Files(t.Context(), Root{Path: dir}); err != nil {
+			t.Fatal(err)
+		}
+		d.read = append(d.read, readFilelist{name: path})
+		return d.FilelistsChanged()
+	}
+	check := func(what string, want bool) {
+		t.Helper()
+		if got := reading(); got != want {
+			t.Errorf("%s: FilelistsChanged = %v, want %v", what, got, want)
+		}
+	}
+	check("the first time", true)
+	check("untouched", false)
+	check("untouched still", false)
+	writeFile(t, path, "module x; // edited\nendmodule\n")
+	check("rewritten", true)
+	check("untouched after that", false)
+	// Its own size and time are as before, but not its directory's, once the
+	// clock that files are stamped with has ticked.
+	for was := StatOrNil(dir); SameOnDisk(was, StatOrNil(dir)); {
+		for _, move := range [][2]string{{path, path + ".away"}, {path + ".away", path}} {
+			if err := os.Rename(move[0], move[1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	check("moved away and back", true)
+	check("untouched after that", false)
+}

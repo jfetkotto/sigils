@@ -2,8 +2,11 @@ package workspace
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -40,7 +43,9 @@ type FilelistDiscoverer struct {
 	warn func(string)
 
 	mu          sync.Mutex
-	visited     []string          // resolved paths of every filelist opened during the last Files() call
+	read        []readFilelist      // what the last Files() call read: every filelist, and each source file named that was not there
+	differed    map[string]sighting // the files the last FilelistsChanged call found to differ, by name
+	texts       map[string]filelistText
 	includeDirs []string          // +incdir+ directories captured during the last Files() call, in first-seen order
 	defines     map[string]string // +define+ names captured during the last Files() call ("" value = defined with no replacement text)
 }
@@ -68,7 +73,8 @@ func (d *FilelistDiscoverer) Roots(ctx context.Context) ([]Root, error) {
 // A cancelled ctx stops the walk between filelist lines and returns
 // ctx.Err(), leaving what the previous call captured in place.
 func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile, error) {
-	st := newDiscoveryState()
+	texts := make(map[string]filelistText) // shared by every walk; a filelist nothing names any more is forgotten
+	st := newDiscoveryState(texts)
 	for _, rel := range d.cfg.Filelists {
 		d.expand(ctx, filepath.Join(root.Path, rel), st)
 	}
@@ -76,11 +82,7 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 		return nil, err
 	}
 
-	visited := make([]string, 0, len(st.seenFilelists))
-	for p := range st.seenFilelists {
-		visited = append(visited, p)
-	}
-	files := st.files
+	files, read := st.files, st.read
 
 	// Each reference filelist is walked with a state of its own, so its
 	// defines and include directories stay with its files. A file the main
@@ -88,16 +90,12 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 	// added again.
 	seen := maps.Clone(st.seenSources)
 	for _, rel := range d.cfg.ReferenceFilelists {
-		ref := newDiscoveryState()
+		ref := newDiscoveryState(texts)
 		d.expand(ctx, filepath.Join(root.Path, rel), ref)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		for p := range ref.seenFilelists {
-			if !slices.Contains(visited, p) {
-				visited = append(visited, p)
-			}
-		}
+		read = append(read, ref.read...)
 		for _, f := range ref.files {
 			if seen[f.ResolvedPath] {
 				continue
@@ -109,7 +107,8 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 	}
 
 	d.mu.Lock()
-	d.visited = visited
+	d.read = read
+	d.texts = texts
 	d.includeDirs = st.includeDirs
 	d.defines = st.defines
 	d.mu.Unlock()
@@ -117,12 +116,13 @@ func (d *FilelistDiscoverer) Files(ctx context.Context, root Root) ([]SourceFile
 	return files, nil
 }
 
-func newDiscoveryState() *discoveryState {
+func newDiscoveryState(texts map[string]filelistText) *discoveryState {
 	return &discoveryState{
 		seenFilelists:   make(map[string]bool),
 		seenSources:     make(map[string]bool),
 		seenIncludeDirs: make(map[string]bool),
 		defines:         make(map[string]string),
+		texts:           texts,
 	}
 }
 
@@ -149,46 +149,231 @@ func (d *FilelistDiscoverer) Defines() map[string]string {
 // +incdir+/+define+ capture through alongside the file/filelist dedup sets.
 type discoveryState struct {
 	seenFilelists   map[string]bool
+	read            []readFilelist
 	seenSources     map[string]bool
 	seenIncludeDirs map[string]bool
 	includeDirs     []string
 	defines         map[string]string
 	files           []SourceFile
+	texts           map[string]filelistText // by path as referenced
 }
 
-// VisitedFilelists returns the resolved paths of every filelist opened
-// during the last Files() call (implements workspace.FilelistProvider),
-// so a caller can watch them for changes and trigger a rescan.
+// filelistText is what a filelist last held. When one cannot be read, as while
+// a branch switch or a generator replaces it, its files are still taken from
+// here: without them the whole design it lists would leave the index. A
+// filelist that is no longer named by another is not asked for, so its files
+// do leave. kept says the text was used so, and that the user has been told.
+type filelistText struct {
+	data []byte
+	kept bool
+}
+
+// VisitedFilelists returns the resolved paths of every filelist the last
+// Files() call reached (implements workspace.FilelistProvider), so a caller can
+// watch them for changes and trigger a rescan. One that was not there is
+// included, as is a source file that was not: a rescan is due when it appears.
 func (d *FilelistDiscoverer) VisitedFilelists() []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return slices.Clone(d.visited)
+	seen := make(map[string]bool, len(d.read))
+	var visited []string
+	for _, r := range d.read {
+		for _, path := range r.watch {
+			if !seen[path] {
+				seen[path] = true
+				visited = append(visited, path)
+			}
+		}
+	}
+	return visited
+}
+
+// readFilelist is how the filelist named by a path stood on disk just before it
+// was read, or a nil info if it was not there to be read, whatever a stat had
+// said. One that is there but cannot be read has its stat.
+//
+// It is compared by looking up the same name in the same way (see lookUp), not
+// by any path worked out from it: that may be another file, which would look
+// changed after every reading.
+type readFilelist struct {
+	name  string
+	info  fs.FileInfo
+	watch []string // where a change to it shows
+	// unreadable marks a filelist that reading failed for another reason than
+	// its absence.
+	unreadable bool
+}
+
+// FilelistsUnreadable implements FilelistChecker.
+func (d *FilelistDiscoverer) FilelistsUnreadable() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.ContainsFunc(d.read, func(r readFilelist) bool { return r.unreadable })
+}
+
+// FilelistReadable implements FilelistChecker.
+func (d *FilelistDiscoverer) FilelistReadable() bool {
+	d.mu.Lock()
+	read := d.read
+	d.mu.Unlock()
+	return slices.ContainsFunc(read, func(r readFilelist) bool {
+		if !r.unreadable {
+			return false
+		}
+		_, err := os.ReadFile(r.name)
+		return err == nil
+	})
+}
+
+// lookUp resolves path as the operating system does when it opens it, so a ".."
+// after a symlink leaves the link's target and one after a missing directory
+// leads nowhere, and returns the file's info. Relative filelist entries are
+// joined to their filelist's directory, and so cleaned, before they get here.
+func lookUp(path string) (resolved string, info fs.FileInfo, err error) {
+	if resolved, err = filepath.EvalSymlinks(path); err != nil {
+		return "", nil, err
+	}
+	return resolved, StatOrNil(resolved), nil
+}
+
+// maxLinks bounds the symlinks absentAt follows, which may form a loop.
+const maxLinks = 40
+
+// absentAt is where a file that lookUp does not find would appear, as a watch
+// on its directory reports it: the path itself, with its directory resolved,
+// and if a dangling symlink is there, where that leads.
+func absentAt(path string) []string {
+	var at []string
+	for range maxLinks {
+		dir, base := filepath.Split(path) // which, unlike Dir, leaves any ".." in place
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return append(at, path)
+		}
+		path = filepath.Join(dir, base)
+		at = append(at, path)
+		target, err := os.Readlink(path)
+		if err != nil {
+			return at
+		}
+		if !filepath.IsAbs(target) {
+			target = dir + string(filepath.Separator) + target
+		}
+		path = target
+	}
+	return at
+}
+
+// sighting is a file as FilelistsChanged found it, with the directories it is
+// named and found in: a file that is moved away and back keeps its own size and
+// time, but not theirs.
+type sighting struct{ file, namedIn, foundIn fs.FileInfo }
+
+func (s sighting) same(o sighting) bool {
+	return SameOnDisk(s.file, o.file) && SameOnDisk(s.namedIn, o.namedIn) && SameOnDisk(s.foundIn, o.foundIn)
+}
+
+// sight looks at the directories first, so a change made meanwhile shows in
+// the next sighting if not in this one.
+func sight(name string) sighting {
+	dir, _ := filepath.Split(name)
+	s := sighting{namedIn: StatOrNil(dir)}
+	if resolved, err := filepath.EvalSymlinks(name); err == nil {
+		s.foundIn = StatOrNil(filepath.Dir(resolved))
+	}
+	_, s.file, _ = lookUp(name)
+	return s
+}
+
+// FilelistsChanged implements FilelistChecker.
+//
+// A file that differs from what was read, but is just as the previous call
+// found it when it differed too, has not changed: it was so during the reading
+// between the two calls, and another would go the same way. That should not
+// happen, but if it did the workspace would be read again without end.
+func (d *FilelistDiscoverer) FilelistsChanged() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	changed := false
+	differ := make(map[string]sighting)
+	for _, r := range d.read {
+		if _, now, _ := lookUp(r.name); SameOnDisk(r.info, now) {
+			continue
+		}
+		now := sight(r.name)
+		if was, ok := d.differed[r.name]; !ok || !was.same(now) {
+			changed = true
+		}
+		differ[r.name] = now
+	}
+	d.differed = differ
+	return changed
+}
+
+// StatOrNil returns path's file info, or nil if there is none to be had, for
+// SameOnDisk to compare.
+func StatOrNil(path string) fs.FileInfo {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil
+	}
+	return info
+}
+
+// SameOnDisk reports whether two results of StatOrNil for one path show the
+// same size and modification time, or no file both times. The inode is left
+// out because some network filesystems do not keep it stable, and a filelist
+// that always looked changed would have the workspace read again without end.
+// A rewrite that keeps the size, within one tick of the filesystem's clock,
+// goes unnoticed.
+func SameOnDisk(was, now fs.FileInfo) bool {
+	if was == nil || now == nil {
+		return was == nil && now == nil
+	}
+	return was.Size() == now.Size() && was.ModTime().Equal(now.ModTime())
 }
 
 func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discoveryState) {
 	if ctx.Err() != nil {
 		return
 	}
-	resolved, err := filepath.EvalSymlinks(path)
+	resolved, info, err := lookUp(path)
+	id := resolved
 	if err != nil {
-		d.warnf("could not resolve filelist %s: %s", path, err)
-		return
+		id = path
 	}
-	if st.seenFilelists[resolved] {
+	if st.seenFilelists[id] {
 		d.warnf("skipping already-visited filelist %s (cyclic or duplicate reference)", path)
 		return
 	}
-	st.seenFilelists[resolved] = true
+	st.seenFilelists[id] = true
 
-	f, err := os.Open(resolved)
+	var data []byte
+	read := readFilelist{name: path, info: info, watch: []string{resolved}}
 	if err != nil {
-		d.warnf("could not open filelist %s: %s", path, err)
-		return
+		read.watch = absentAt(path)
+	} else if data, err = os.ReadFile(resolved); errors.Is(err, fs.ErrNotExist) {
+		read.info = nil
 	}
-	defer f.Close()
+	read.unreadable = err != nil && !errors.Is(err, fs.ErrNotExist)
+	st.read = append(st.read, read)
+	if err != nil {
+		d.mu.Lock()
+		last, known := d.texts[path]
+		d.mu.Unlock()
+		if !known {
+			d.warnf("could not read filelist %s: %s", path, err)
+			return
+		}
+		if !last.kept {
+			d.warnf("could not read filelist %s: %s; keeping the files it listed until it can be read again", path, err)
+		}
+		data = last.data
+	}
+	st.texts[path] = filelistText{data: data, kept: err != nil}
 
 	dir := filepath.Dir(path)
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	scanner.Buffer(make([]byte, 0, 64<<10), maxFilelistLine)
 	for scanner.Scan() {
 		if ctx.Err() != nil {
@@ -249,6 +434,7 @@ func (d *FilelistDiscoverer) expand(ctx context.Context, path string, st *discov
 		entryResolved, err := filepath.EvalSymlinks(entry)
 		if err != nil {
 			d.warnf("could not resolve source file %s (referenced from %s): %s", entry, path, err)
+			st.read = append(st.read, readFilelist{name: entry, watch: absentAt(entry)})
 			continue
 		}
 		if st.seenSources[entryResolved] {

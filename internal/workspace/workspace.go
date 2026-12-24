@@ -59,6 +59,20 @@ type FilelistProvider interface {
 	Defines() map[string]string
 }
 
+// FilelistChecker is an optional capability of a FilelistProvider:
+// FilelistsChanged reports whether any filelist now differs on disk from what
+// the last Files() call read. A caller that watches the filelists asks once
+// the watch is in place, since a change made before that produces no event.
+type FilelistChecker interface {
+	FilelistsChanged() bool
+
+	// FilelistsUnreadable reports whether the last Files() call found a filelist
+	// that is there but could not be read, and FilelistReadable whether one of
+	// those can be now. No difference on disk need show that, nor any event.
+	FilelistsUnreadable() bool
+	FilelistReadable() bool
+}
+
 // StaticDiscoverer remembers the roots reported at initialize time. It
 // does no filesystem walking or filelist parsing.
 type StaticDiscoverer struct {

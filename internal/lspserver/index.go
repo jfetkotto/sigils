@@ -33,10 +33,12 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 }
 
 // discovery is what discover found: the source files, and whether the
-// workspace's roots could be listed at all.
+// workspace's roots could be listed at all. stamps is filled in as the files
+// are read.
 type discovery struct {
-	files []workspace.SourceFile
-	ok    bool
+	files  []workspace.SourceFile
+	ok     bool
+	stamps *readStamps
 }
 
 // discover lists the workspace's source files. It reads the filelists but not
@@ -47,7 +49,7 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 	roots, err := discoverer.Roots(ctx)
 	if err != nil {
 		s.log.Warningf("indexing: could not list workspace roots: %s", err)
-		return discovery{}
+		return discovery{stamps: newReadStamps()}
 	}
 
 	var all []workspace.SourceFile
@@ -59,7 +61,7 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 		}
 		all = append(all, files...)
 	}
-	return discovery{files: all, ok: true}
+	return discovery{files: all, ok: true, stamps: newReadStamps()}
 }
 
 // applyDiscovery is the part of buildIndex that changes the index: it sets up
@@ -70,6 +72,7 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		return nil
 	}
 	all := found.files
+	s.includes.stamps.Store(found.stamps) // before anything scans with this reading's configuration
 
 	if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 		s.includes.Invalidate()
@@ -121,6 +124,10 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		// disk, but it's re-scanned through SetFile like everything else
 		// rather than left untouched with whatever config was active at
 		// its last keystroke.
+		//
+		// It is stamped all the same: it may be closed, and then change on
+		// disk, before it is watched.
+		found.stamps.noteFile(file)
 		if s.scanOpenBuffer(uri) {
 			indexed.Add(1)
 			return
@@ -128,6 +135,7 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 		data, err := os.ReadFile(file.ResolvedPath)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s: %s", file.ResolvedPath, err)
+			found.stamps.noteFailed(file.LogicalPath)
 			return
 		}
 		s.publishDiagnostics(s.index.SetFile(uri, string(data)))
@@ -310,11 +318,16 @@ func forEachParallel(ctx context.Context, n int, fn func(i int)) {
 // before it changes the index: until then the index holds the whole workspace
 // as last read, so holding the pass would only delay diagnostics, and
 // indefinitely if a filelist could not be read.
-func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) {
+//
+// ended is closed once nothing is read or watched any more.
+func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discoverer) (ended <-chan struct{}) {
 	s.holdSyntax()
 	s.beginIndexing()
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		var prev map[string]bool
+		retryAfter := s.watchDebounce
 		for first := true; ; first = false {
 			found := s.discover(ctx, discoverer)
 			if !first {
@@ -325,15 +338,25 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 			s.endIndexing()
 
 			var filelists []string
+			r := &reading{known: prev, missed: func() ([]workspace.SourceFile, bool) {
+				return s.changedSinceRead(ctx, discoverer, found, files)
+			}}
 			if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 				filelists = fp.VisitedFilelists()
+				r.includeDirs = allIncludeDirs(fp.IncludeDirs(), found.files)
+			}
+			if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
+				r.retry, r.retryAfter = fc.FilelistReadable, &retryAfter
+			} else {
+				retryAfter = s.watchDebounce
 			}
 
-			if !s.watchFiles(ctx, files, filelists) {
+			if !s.watchFiles(ctx, files, filelists, r) {
 				return
 			}
 		}
 	}()
+	return done
 }
 
 // rebuildIndex runs one full discovery+scan pass and reconciles the index
@@ -350,8 +373,20 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 // applyRebuild is the part of rebuildIndex that comes after discovery, and the
 // only part that changes the index.
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	files := s.applyDiscovery(ctx, discoverer, found)
-	files = append(files, s.scanIncludeDiscoveredFiles(ctx, files)...)
+	// A header scanned for itself may include one that no listed file's scan
+	// reached, as it has other macros then, so this goes on until none is new.
+	// watchFiles would find them too, but after the semantic pass had begun.
+	var unread []workspace.SourceFile
+	for {
+		headers, failed := s.scanIncludeDiscoveredFiles(ctx, append(files, unread...), found.stamps)
+		files, unread = append(files, headers...), append(unread, failed...)
+		if len(headers) == 0 {
+			break
+		}
+	}
 
 	current := make(map[string]bool, len(files))
 	for _, f := range files {
@@ -359,7 +394,12 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 	}
 	s.removeStaleFiles(prev, current)
 	s.releaseSyntax(current)
-	return files, current
+	// Only now: a header that could not be read has not been scanned, but it
+	// has to be watched, and dropped later if nothing includes it any more.
+	for _, f := range unread {
+		current[pathToURI(f.LogicalPath)] = true
+	}
+	return append(files, unread...), current
 }
 
 // scanIncludeDiscoveredFiles finds every URI discovered's own freshly-
@@ -372,7 +412,10 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 // comment) and no dependency-graph entry for its own includes, if it has
 // any -- both only ever come from a direct scan. Returns SourceFile-shaped
 // entries for them so the caller can fold them into the watched file set,
-// and the returned+discovered union into the staleness check, too.
+// and the returned+discovered union into the staleness check, too. unread
+// holds those that could not be read, as when one is deleted after its includer
+// read it: they are still to be compared with their stamps and watched, or the
+// includer would keep what it read and never hear of the header's return.
 //
 // Deliberately consults IncludesOf (this pass's fresh data), not every URI
 // the index holds declarations for (which can still include a stale entry
@@ -380,7 +423,7 @@ func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discover
 // reconciliation runs) -- using the latter would make an include-discovered
 // file "sticky" forever once found once, even after nothing includes it
 // anymore.
-func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile) []workspace.SourceFile {
+func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []workspace.SourceFile, stamps *readStamps) (extra, unread []workspace.SourceFile) {
 	known := make(map[string]bool, len(discovered))
 	for _, f := range discovered {
 		known[pathToURI(f.LogicalPath)] = true
@@ -400,16 +443,17 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		candidates = append(candidates, uri)
 	}
 
-	// scanned[i] is candidates[i]'s path once it has been indexed, and ""
-	// if it wasn't, so the result keeps candidates' order however the
-	// workers interleave.
-	scanned := make([]string, len(candidates))
+	// scanned[i] is candidates[i]'s path once it has been indexed and
+	// failed[i] its path if it could not be read, "" otherwise, so the results
+	// keep candidates' order however the workers interleave.
+	scanned, failed := make([]string, len(candidates)), make([]string, len(candidates))
 	forEachParallel(ctx, len(candidates), func(i int) {
 		uri := candidates[i]
 		path, err := uriToPath(uri)
 		if err != nil {
 			return
 		}
+		stamps.noteFile(workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
 		// Same "buffer text, but still re-scanned through SetFile"
 		// treatment as buildIndex -- an `include d file can also be
 		// directly open in the editor, and this pass's resolver/macro
@@ -421,19 +465,23 @@ func (s *Server) scanIncludeDiscoveredFiles(ctx context.Context, discovered []wo
 		data, err := os.ReadFile(path)
 		if err != nil {
 			s.log.Warningf("indexing: could not read %s (discovered via `include): %s", path, err)
+			stamps.noteFailed(path)
+			failed[i] = path
 			return
 		}
 		s.publishDiagnostics(s.index.SetFile(uri, string(data)))
 		scanned[i] = path
 	})
 
-	var extra []workspace.SourceFile
-	for _, path := range scanned {
-		if path != "" {
+	for i := range candidates {
+		if path := scanned[i]; path != "" {
 			extra = append(extra, workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
 		}
+		if path := failed[i]; path != "" {
+			unread = append(unread, workspace.SourceFile{LogicalPath: path, ResolvedPath: path})
+		}
 	}
-	return extra
+	return extra, unread
 }
 
 // scanOpenBuffer indexes an open document's live text, retrying if an edit

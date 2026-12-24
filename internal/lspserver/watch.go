@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/fsnotify/fsnotify"
@@ -22,6 +24,11 @@ import (
 // NewServer copies it into Server.watchDebounce, which a test can shorten
 // on its own instance without touching any other test's server.
 const defaultWatchDebounce = 500 * time.Millisecond
+
+// maxFilelistRetry is the longest watchFiles waits before it tries again to
+// read a filelist that is there but could not be read. Nothing may tell of the
+// moment it can be: an error of a network filesystem passes without an event.
+const maxFilelistRetry = time.Minute
 
 // watchFiles watches the parent directories of every discovered source
 // file and filelist file for on-disk changes, keeping the index fresh for
@@ -40,14 +47,48 @@ const defaultWatchDebounce = 500 * time.Millisecond
 // re-read per touched source file, or one rebuild if any filelist was
 // touched.
 //
-// Known limitations: a brand-new file that isn't yet referenced by any
-// watched filelist won't be picked up until either the filelist is edited
-// to reference it (which does trigger a full rescan) or the server
-// restarts. A very large workspace's file set can also exceed the host
-// OS's watch-handle limit (e.g. Linux's inotify instance limit); when that
-// happens, watching degrades to "some files aren't live-reindexed until
-// restart" rather than failing outright.
-func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string) bool {
+// r is what the reading of the workspace that found the files leaves for the
+// watch to finish; a nil r leaves nothing. Three rules bring the index to what
+// a fresh reading would give, whatever happened to a file and when:
+//
+//   - A change made after a file was read and before its directory is watched
+//     produces no event, so r.missed looks for one once everything is watched,
+//     and it is handled as if its event had arrived.
+//   - A file whose `include did not resolve is scanned again when a file the
+//     include may mean appears (see headerWatch).
+//   - A header that any scan is the first to reach, also an edit's or the macro
+//     timer's (see includeChanges), is watched, and only then read, as a changed
+//     file.
+//
+// A filelist that is there but could not be read is tried again, ever more
+// seldom, until it can be.
+//
+// Known limitations: a brand-new file that isn't yet referenced by any watched
+// filelist won't be picked up until either the filelist is edited to reference
+// it (which does trigger a full rescan) or the server restarts. A directory
+// that is not there when it would be watched is not watched when it appears,
+// nor is one that is deleted while it is watched and made again. A symlink that
+// is made to lead elsewhere goes unnoticed, unless a filelist names the link
+// itself and it led nowhere; the target of a dangling symlink that an include
+// names is not watched. A header that appears earlier in the search order than
+// the one an `include found does not have the includer scanned again. A very
+// large workspace's file set can also exceed the host OS's watch-handle limit
+// (e.g. Linux's inotify instance limit); when that happens, watching degrades
+// to "some files aren't live-reindexed until restart" rather than failing
+// outright. A header that nothing includes any more stays in the index until
+// the workspace is next read, and what a removed file's scan last reported
+// about a header stays until the header or another file that includes it is
+// scanned. A header's own scan starts from the macros its first includer left,
+// and is not made again when those change. A listed file or a header that is
+// there but cannot be read is tried once more, and then only when it changes.
+// On macOS and the BSDs a file that comes and goes within moments may give no
+// event, and neither does a new file whose name sorts after that of a dangling
+// symlink in its directory. Where names ignore case or the Unicode form of an
+// accent, as on macOS, a file named otherwise than it is stored is read but its
+// changes are not noticed. An edit's rescan of a header's includer runs beside
+// this, and if the includer changes on disk just then it may be left out of
+// date.
+func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceFile, filelistPaths []string, r *reading) bool {
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		s.log.Warningf("file watching: could not start: %s", err)
@@ -67,11 +108,55 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 		filelistSet[p] = true
 		dirs[filepath.Dir(p)] = true
 	}
-	for dir := range dirs {
+	watch := func(dir string) {
+		dirs[dir] = true
 		if err := watcher.Add(dir); err != nil {
 			s.log.Warningf("file watching: could not watch %s: %s", dir, err)
 		}
 	}
+	for dir := range dirs {
+		watch(dir)
+	}
+	if r == nil {
+		r = &reading{}
+	}
+	if r.known == nil {
+		r.known = make(map[string]bool, len(sourceFiles))
+		for _, f := range sourceFiles {
+			r.known[pathToURI(f.LogicalPath)] = true
+		}
+	}
+	headers := headerWatch{s: s, includeDirs: r.includeDirs, looked: make(map[string]bool)}
+	rescan := make(map[string]bool)    // URIs to scan again though they have not changed
+	pending := make(map[string]string) // resolved event path -> logical path
+	// followIncludes watches the headers that scans have reached, or looked for
+	// in vain, since it was last called. A file that is not the workspace's, but
+	// only open in the editor, does not bring its headers in.
+	followIncludes := func() {
+		for _, uri := range s.rescanned.take() {
+			if !r.known[uri] {
+				continue
+			}
+			for _, header := range s.index.IncludesOf(uri) {
+				path, err := uriToPath(header)
+				if err != nil || r.known[header] {
+					continue
+				}
+				r.known[header] = true
+				sourceByPath[path] = path
+				if dir := filepath.Dir(path); !dirs[dir] {
+					watch(dir)
+				}
+				pending[path] = path
+			}
+		}
+		headers.look(ctx, func(dir string) {
+			if !dirs[dir] {
+				watch(dir)
+			}
+		}, rescan)
+	}
+	followIncludes()
 	if s.watchArmed != nil {
 		s.watchArmed()
 	}
@@ -94,13 +179,40 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 			timer.Stop()
 		}
 	}()
-	pending := make(map[string]string) // resolved event path -> logical path
 	rebuildPending := false
+	if r.missed != nil {
+		var files []workspace.SourceFile
+		files, rebuildPending = r.missed()
+		for _, f := range files {
+			pending[f.ResolvedPath] = f.LogicalPath
+		}
+	}
+	if len(pending) > 0 || len(rescan) > 0 || rebuildPending {
+		s.log.Infof("files changed on disk while the workspace was read (%d changed, %d with an include that now resolves, filelist changed: %t); catching up shortly", len(pending), len(rescan), rebuildPending)
+		armTimer()
+	}
+
+	var retryC <-chan time.Time
+	if r.retry != nil {
+		retryC = time.After(*r.retryAfter)
+	}
 
 	for {
 		select {
 		case <-ctx.Done():
 			return false
+
+		case <-s.rescanned.wake:
+			armTimer()
+
+		case <-retryC:
+			readable := r.retry()
+			*r.retryAfter = min(2**r.retryAfter, maxFilelistRetry)
+			if readable {
+				s.log.Infof("a filelist can be read again; rescanning the workspace")
+				return true
+			}
+			retryC = time.After(*r.retryAfter)
 
 		case event, ok := <-watcher.Events:
 			if !ok {
@@ -129,7 +241,7 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 
 			if filelistSet[event.Name] {
 				if !rebuildPending {
-					s.log.Infof("filelist %s changed on disk; rescanning the workspace shortly", event.Name)
+					s.log.Infof("%s changed on disk; rescanning the workspace shortly", event.Name)
 				}
 				rebuildPending = true
 				armTimer()
@@ -138,6 +250,15 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 
 			logicalPath, isSource := sourceByPath[event.Name]
 			if !isSource {
+				if event.Op&fsnotify.Create != 0 {
+					// A scan that missed it may not be written yet: that one's
+					// report has it looked for again.
+					delete(headers.looked, event.Name)
+					for _, uri := range s.index.MissedBy(event.Name) {
+						rescan[uri] = true
+						armTimer()
+					}
+				}
 				continue
 			}
 			pending[event.Name] = logicalPath
@@ -153,11 +274,18 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 				eventPaths = append(eventPaths, eventPath)
 				changed = append(changed, pathToURI(logicalPath))
 			}
+			s.syncMu.Lock()
 			forEachParallel(ctx, len(eventPaths), func(i int) {
 				s.syncFromDisk(eventPaths[i], pending[eventPaths[i]])
 			})
 			clear(pending)
-			s.cascadeReindexDependents(ctx, changed)
+			s.cascadeReindexDependents(ctx, changed, slices.Collect(maps.Keys(rescan))...)
+			s.syncMu.Unlock()
+			clear(rescan)
+			followIncludes()
+			if len(pending) > 0 || len(rescan) > 0 {
+				armTimer()
+			}
 
 		case err, ok := <-watcher.Errors:
 			if !ok {
@@ -217,19 +345,28 @@ func (s *Server) syncFromDisk(eventPath, logicalPath string) {
 // every module includes can have thousands of them, and this runs inside
 // watchFiles' event loop, so every other file event waits for it. ctx is
 // watchFiles' own, so Shutdown interrupts a long cascade too.
-func (s *Server) cascadeReindexDependents(ctx context.Context, changed []string) {
+//
+// A file with an unresolved `include that one of changed may satisfy is
+// rescanned with them, as are the files in also.
+func (s *Server) cascadeReindexDependents(ctx context.Context, changed []string, also ...string) {
 	seen := make(map[string]bool, len(changed))
 	for _, uri := range changed {
 		seen[uri] = true
 	}
 	var deps []string
-	for _, uri := range changed {
-		for _, dep := range s.index.Dependents(uri) {
-			if seen[dep] {
-				continue
+	add := func(uris []string) {
+		for _, dep := range uris {
+			if !seen[dep] {
+				seen[dep] = true
+				deps = append(deps, dep)
 			}
-			seen[dep] = true
-			deps = append(deps, dep)
+		}
+	}
+	add(also)
+	for _, uri := range changed {
+		add(s.index.Dependents(uri))
+		if path, err := uriToPath(uri); err == nil {
+			add(s.index.MissedBy(path))
 		}
 	}
 	forEachParallel(ctx, len(deps), func(i int) { s.reindexURI(deps[i]) })

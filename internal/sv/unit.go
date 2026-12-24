@@ -104,6 +104,8 @@ func (ix *Index) SetUnit(uris []string, read func(uri string) (string, bool)) {
 				var deps []string
 				f.end, f.effect, deps = preprocessMacros(uri, src.text, factory, initial, f.start)
 				u.noteIncludes(uri, deps)
+			} else if f.start == nil {
+				f.end = initialSet(uri, initial)
 			}
 			carried = f.end
 			i++
@@ -157,6 +159,14 @@ func preprocessMacros(uri, text string, factory ResolverFactory, initial map[str
 		deps = resolver.Resolved()
 	}
 	return res.Macros, effect{res.References, res.Written, res.Cleared}, deps
+}
+
+// initialSet is what the first file of a unit leaves when it is not there: the
+// +define+ macros, as an empty file would. A nil set in their place would say
+// that nothing is defined, to a comparison and to the files after it.
+func initialSet(uri string, initial map[string]string) *preprocessor.Macros {
+	end, _, _ := preprocessMacros(uri, "", nil, initial, nil)
+	return end
 }
 
 // differences are the names, among those that could, on which what a file now
@@ -354,10 +364,20 @@ func (ix *Index) forgetMacrosLocked(uri string) bool {
 		return false
 	}
 	f, ok := ix.unit.state[uri]
-	if !ok || f.end == f.start {
+	if !ok {
 		return false
 	}
-	changed := differences(f.start, f.end, effect{}, f.effect, nil)
+	// Its effect goes even if it changed nothing, having defined a name as it
+	// was defined already: PropagateMacros would define it again from here once
+	// the earlier definition had gone.
+	end, did := f.end, f.effect
 	f.end, f.effect = f.start, effect{}
+	if end == f.start {
+		return false
+	}
+	if f.start == nil {
+		f.end = initialSet(uri, ix.initialMacros)
+	}
+	changed := differences(f.end, end, effect{}, did, nil)
 	return ix.unit.mark(f.index+1, changed)
 }

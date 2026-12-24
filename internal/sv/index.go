@@ -228,6 +228,14 @@ type Index struct {
 	// dependency slice.
 	dependedOnBy map[string]map[string]bool
 
+	// misses[uri] holds the includes uri's last scan could not resolve, and
+	// missedBy is the inverse, by missKey of the name (see MissedBy).
+	misses   map[string][]IncludeMiss
+	missedBy map[string]map[string]bool
+	// onIncludes, if set, is told of each file whose scan changed what it
+	// includes, or fails to (see OnIncludes).
+	onIncludes func(uri string)
+
 	// errByURI[uri] holds every preprocessing/parsing Diagnostic from
 	// uri's last scan -- see Diagnostics.
 	errByURI map[string][]Diagnostic
@@ -336,6 +344,8 @@ func NewIndex() *Index {
 		occByName:      make(map[string]map[string][]occurrence),
 		occNamesByURI:  make(map[string][]string),
 		dependsOn:      make(map[string][]string),
+		misses:         make(map[string][]IncludeMiss),
+		missedBy:       make(map[string]map[string]bool),
 		dependedOnBy:   make(map[string]map[string]bool),
 		errByURI:       make(map[string][]Diagnostic),
 		importsByURI:   make(map[string][]importDecl),
@@ -660,11 +670,15 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 	if hook := AfterScanHook.Load(); hook != nil {
 		(*hook)(uri)
 	}
-	stale := false
+	stale, included := false, false
 	var onStale func()
+	var onIncludes func(string)
 	defer func() { // after the lock is released
 		if stale && onStale != nil {
 			onStale()
+		}
+		if included && onIncludes != nil {
+			onIncludes(uri)
 		}
 	}()
 	ix.mu.Lock()
@@ -672,7 +686,7 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 	if ix.settings != settings {
 		return nil, false
 	}
-	onStale = ix.onStale
+	onStale, onIncludes = ix.onStale, ix.onIncludes
 	if !scoped {
 		stale = ix.leaveLocked(uri, res.macros, res.did, includes)
 	}
@@ -759,7 +773,10 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 	if resolver != nil {
 		deps = resolver.Resolved()
 	}
+	wasIncluded, wasMissed := ix.dependsOn[uri], ix.misses[uri]
 	ix.recordDependenciesLocked(uri, deps)
+	ix.recordMissesLocked(uri, last.includes)
+	included = !slices.Equal(wasIncluded, ix.dependsOn[uri]) || !slices.Equal(wasMissed, ix.misses[uri])
 	ix.syncNamesLocked()
 
 	return touchedURIs, true
@@ -973,6 +990,7 @@ func (ix *Index) removeLocked(uri string) []string {
 	ix.removeOccurrencesLocked(uri)
 	ix.recordMemberLinksLocked(uri, nil)
 	ix.recordDependenciesLocked(uri, nil)
+	ix.recordMissesLocked(uri, nil)
 	return cleared
 }
 

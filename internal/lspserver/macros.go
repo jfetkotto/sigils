@@ -66,6 +66,8 @@ func (s *Server) refreshMacros() {
 	if done := s.macroDone; done != nil {
 		defer done()
 	}
+	s.syncMu.Lock()
+	defer s.syncMu.Unlock()
 	stale := s.index.PropagateMacros(func(uri string) (string, bool) {
 		if text, ok := s.currentText(uri); ok {
 			return text, true
