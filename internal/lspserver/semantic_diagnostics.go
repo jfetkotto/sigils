@@ -182,6 +182,10 @@ func (s *Server) armFullPass() {
 // armed to follow once the edits stop. Otherwise it is the full pass.
 func (s *Server) refreshSemantic() {
 	s.mu.Lock()
+	if s.shutdownReceived { // the timer had fired by the time Shutdown stopped it
+		s.mu.Unlock()
+		return
+	}
 	if s.indexing > 0 {
 		// A timer armed before the workspace began to be read. What changed,
 		// and whether a full pass is wanted, are kept for the pass that

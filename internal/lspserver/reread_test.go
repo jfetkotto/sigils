@@ -13,7 +13,6 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
-	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -166,8 +165,8 @@ func TestRereadScanHoldsPasses(t *testing.T) {
 		close(paused)
 		<-resume
 	}
-	sv.AfterScanHook.Store(&hook)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	h.s.index.SetAfterScanHook(hook)
+	t.Cleanup(func() { h.s.index.SetAfterScanHook(nil) })
 	var once sync.Once
 	proceed := func() { once.Do(func() { close(resume) }) }
 	t.Cleanup(proceed)

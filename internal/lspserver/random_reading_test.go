@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -287,7 +286,6 @@ func testRandomChanges(t *testing.T, odd, conditional bool) {
 		sequences = n
 	}
 	oneWorker(t)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
 	first, _ := strconv.Atoi(os.Getenv("SIGILS_FIRST_SEQUENCE"))
 	for seed := first; seed < first+sequences; seed++ {
 		w := &randomWorkspace{t: t, dir: evalSymT(t, t.TempDir()), files: randomFiles, odd: odd, conditional: conditional, rng: rand.New(rand.NewPCG(81, uint64(seed)))}
@@ -313,8 +311,6 @@ func testRandomChanges(t *testing.T, odd, conditional bool) {
 		}
 		w.left = 1 + w.rng.IntN(10)
 
-		hook := func(uri string) { w.change("scan of "+filepath.Base(uri), .4) }
-		sv.AfterScanHook.Store(&hook)
 		cfg := workspace.Config{Filelists: []string{"top.f"}}
 		d := &everyWatchDiscoverer{
 			FilelistDiscoverer: workspace.NewFilelistDiscoverer(workspace.Root{Path: w.dir}, cfg, nil),
@@ -322,6 +318,7 @@ func testRandomChanges(t *testing.T, odd, conditional bool) {
 			beforeWatch:        func() { w.change("before the watch", .6) },
 		}
 		s := newTestServer()
+		s.index.SetAfterScanHook(func(uri string) { w.change("scan of "+filepath.Base(uri), .4) })
 		s.watchDebounce, s.macroDebounce = time.Millisecond, time.Millisecond
 		armed := make(chan struct{}, 1)
 		s.watchArmed = func() {

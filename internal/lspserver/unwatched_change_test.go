@@ -14,7 +14,6 @@ import (
 	"github.com/jfetkotto/svparse/v2/ast"
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
-	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -65,9 +64,9 @@ func unwatchedWorkspace(t *testing.T) (*Server, string, *unwatchedDiscoverer) {
 	return s, dir, d
 }
 
-// afterScanOf calls f once, after the next scan of path and before the scan is
-// written to the index.
-func afterScanOf(t *testing.T, path string, f func()) {
+// afterScanOf calls f once, after the next scan of path by s and before the
+// scan is written to the index.
+func afterScanOf(t *testing.T, s *Server, path string, f func()) {
 	t.Helper()
 	want := pathToURI(path)
 	var once sync.Once
@@ -76,8 +75,8 @@ func afterScanOf(t *testing.T, path string, f func()) {
 			once.Do(f)
 		}
 	}
-	sv.AfterScanHook.Store(&hook)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	s.index.SetAfterScanHook(hook)
+	t.Cleanup(func() { s.index.SetAfterScanHook(nil) })
 }
 
 // oneWorker has a reading scan its files one at a time, in filelist order.
@@ -176,7 +175,7 @@ func TestChangeBeforeWatchingIsReindexed(t *testing.T) {
 // so it is the first of those reads that counts.
 func TestHeaderChangedDuringReadingRescansItsIncluder(t *testing.T) {
 	s, dir, d := unwatchedWorkspace(t)
-	afterScanOf(t, filepath.Join(dir, "top.sv"), func() { writeFileT(t, filepath.Join(dir, "defs.svh"), "\n") })
+	afterScanOf(t, s, filepath.Join(dir, "top.sv"), func() { writeFileT(t, filepath.Join(dir, "defs.svh"), "\n") })
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.indexAndWatch(ctx, d)
@@ -205,7 +204,7 @@ func TestUnchangedWorkspaceHasNothingMissed(t *testing.T) {
 func TestHeaderDeletedDuringReading(t *testing.T) {
 	s, dir, d := unwatchedWorkspace(t)
 	defs := filepath.Join(dir, "defs.svh")
-	afterScanOf(t, filepath.Join(dir, "top.sv"), func() { removeT(t, defs) })
+	afterScanOf(t, s, filepath.Join(dir, "top.sv"), func() { removeT(t, defs) })
 	startReading(t, s, d)
 	waitForModule(t, s, "from_new", true)
 
@@ -218,7 +217,7 @@ func TestHeaderDeletedDuringReading(t *testing.T) {
 func TestHeaderDeletedAndRewrittenDuringReading(t *testing.T) {
 	s, dir, d := unwatchedWorkspace(t)
 	defs := filepath.Join(dir, "defs.svh")
-	afterScanOf(t, filepath.Join(dir, "top.sv"), func() { removeT(t, defs) })
+	afterScanOf(t, s, filepath.Join(dir, "top.sv"), func() { removeT(t, defs) })
 	d.beforeWatch = func() { writeFileT(t, defs, "// nothing\n") }
 	startReading(t, s, d)
 	waitForModule(t, s, "from_new", true)
@@ -244,7 +243,7 @@ func unwatchedMacros(t *testing.T) (*Server, string, *unwatchedDiscoverer) {
 func TestListedFileDeletedDuringFirstReading(t *testing.T) {
 	oneWorker(t)
 	s, dir, d := unwatchedMacros(t)
-	afterScanOf(t, filepath.Join(dir, "first.sv"), func() { removeT(t, filepath.Join(dir, "mac.sv")) })
+	afterScanOf(t, s, filepath.Join(dir, "first.sv"), func() { removeT(t, filepath.Join(dir, "mac.sv")) })
 	startReading(t, s, d)
 	waitForModule(t, s, "without_old", true)
 }
@@ -265,7 +264,7 @@ func TestListedFileDeletedDuringLaterReading(t *testing.T) {
 				if early {
 					removeT(t, mac)
 				} else {
-					afterScanOf(t, filepath.Join(dir, "first.sv"), func() { removeT(t, mac) })
+					afterScanOf(t, s, filepath.Join(dir, "first.sv"), func() { removeT(t, mac) })
 				}
 			}
 			armed := make(chan struct{}, 8)
@@ -295,8 +294,8 @@ func TestMissingFilesAreHandledOnce(t *testing.T) {
 			removeT(t, filepath.Join(dir, "leaf.sv"))
 		}
 	}
-	sv.AfterScanHook.Store(&hook)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	s.index.SetAfterScanHook(hook)
+	t.Cleanup(func() { s.index.SetAfterScanHook(nil) })
 	s.watchArmed = func() { armings.Add(1) }
 	startReading(t, s, d)
 	waitForModule(t, s, "from_new", true)
@@ -409,7 +408,7 @@ func TestHeaderGoneWhenItsIncluderIsScanned(t *testing.T) {
 				if moved {
 					back = func() { renameT(t, defs+".away", defs) }
 				}
-				afterScanOf(t, filepath.Join(dir, "leaf.sv"), func() { renameT(t, defs, defs+".away") })
+				afterScanOf(t, s, filepath.Join(dir, "leaf.sv"), func() { renameT(t, defs, defs+".away") })
 				armed := make(chan struct{}, 8)
 				s.watchArmed = func() { armed <- struct{}{} }
 				if !late {
@@ -438,7 +437,7 @@ func TestListedFileMovedAwayAndBack(t *testing.T) {
 	oneWorker(t)
 	s, dir, d := unwatchedWorkspace(t)
 	leaf := filepath.Join(dir, "leaf.sv")
-	afterScanOf(t, filepath.Join(dir, "top.sv"), func() { renameT(t, leaf, leaf+".away") })
+	afterScanOf(t, s, filepath.Join(dir, "top.sv"), func() { renameT(t, leaf, leaf+".away") })
 	d.beforeWatch = func() { renameT(t, leaf+".away", leaf) }
 	startReading(t, s, d)
 	waitForModule(t, s, "leaf", true)
@@ -616,7 +615,7 @@ func TestFileDroppedWhileTheMacroTimerScansIt(t *testing.T) {
 			startReading(t, s, d)
 			waitArmed(t, armed)
 			scanning := make(chan struct{})
-			afterScanOf(t, leaf, func() {
+			afterScanOf(t, s, leaf, func() {
 				if how == "deleted" {
 					removeT(t, leaf)
 				} else {
@@ -761,8 +760,8 @@ func TestHeaderCreatedWhileAnEditIsScanned(t *testing.T) {
 			waitForModule(t, s, "late", true)
 		}
 	}
-	sv.AfterScanHook.Store(&hook)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	s.index.SetAfterScanHook(hook)
+	t.Cleanup(func() { s.index.SetAfterScanHook(nil) })
 	changeWhole(t, s, leaf, 2, text+"// edited\n")
 	waitForModule(t, s, "late", true)
 }

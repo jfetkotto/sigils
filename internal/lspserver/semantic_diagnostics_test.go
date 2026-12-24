@@ -11,7 +11,6 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
-	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -306,8 +305,8 @@ func TestEditDuringTheFollowUpFullPass(t *testing.T) {
 				<-release
 			}
 		}
-		semantic.PassHook.Store(&hook)
-		t.Cleanup(func() { semantic.PassHook.Store(nil) })
+		h.s.sem.SetPassHook(hook)
+		t.Cleanup(func() { h.s.sem.SetPassHook(nil) })
 
 		openText(t, h.s, openURI, "module leaf(input a);\nendmodule\n")
 		touched := h.s.index.SetFile(userURI, "module user;\n  logic x;\n  leaf l(.a(x));\nendmodule\n")
@@ -348,5 +347,71 @@ func TestEditDuringTheFollowUpFullPass(t *testing.T) {
 		if want := []string{"user:[unknown-port]", "|"}; !slices.Equal(full, want) {
 			t.Errorf("the full pass published %q, want %q", full, want)
 		}
+	})
+}
+
+// After shutdown there is no more to answer: a full pass waiting for its timer
+// does not run, one already running is ended and publishes nothing, and a timer
+// that had fired by then starts none. The clock is synctest's.
+func TestShutdownEndsTheSemanticPasses(t *testing.T) {
+	const uri = "file:///m.sv"
+	shutdown := func(t *testing.T, h *semanticHarness) {
+		t.Helper()
+		if err := h.s.Shutdown(nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Run("waiting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newSemanticHarness(t)
+			h.set(t, uri, "module m(input logic a);\nendmodule\n")
+			h.s.mu.Lock()
+			h.s.semScopedAfter = -1
+			h.s.mu.Unlock()
+			h.set(t, uri, inputDriven)
+			h.s.mu.Lock()
+			pending := h.s.semFullPending
+			h.s.mu.Unlock()
+			if !pending {
+				t.Fatal("the full pass is not waiting for its timer")
+			}
+			var passes atomic.Int32
+			h.s.sem.SetPassHook(func(bool) { passes.Add(1) })
+			shutdown(t, h)
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			// As a timer that fired as the shutdown was handled would.
+			h.s.index.SetFile(uri, inputDriven+"// edited\n")
+			h.s.refreshSemantic()
+			if n := passes.Load(); n != 0 {
+				t.Errorf("%d passes ran after shutdown", n)
+			}
+		})
+	})
+	t.Run("running", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			h := newSemanticHarness(t)
+			var passes atomic.Int32
+			entered, release := make(chan struct{}), make(chan struct{})
+			h.s.sem.SetPassHook(func(bool) {
+				if passes.Add(1) == 1 {
+					close(entered)
+					<-release
+				}
+			})
+			h.s.publishDiagnostics(h.s.index.SetFile(uri, inputDriven))
+			<-entered
+			shutdown(t, h)
+			close(release)
+			h.wait(t)
+			time.Sleep(time.Hour)
+			synctest.Wait()
+			if got := h.diagnostics(uri); len(got) != 0 {
+				t.Errorf("the pass running at shutdown published %v", diagnosticCodes(got))
+			}
+			if n := passes.Load(); n != 1 {
+				t.Errorf("%d passes ran, want only the one running at shutdown", n)
+			}
+		})
 	})
 }

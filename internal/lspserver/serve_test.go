@@ -233,4 +233,5 @@ endmodule
 		})
 	})
 	wg.Wait()
+	_ = s.Shutdown(nil) // while the last edits' pass runs or waits for its timer
 }

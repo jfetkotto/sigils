@@ -235,6 +235,8 @@ type Index struct {
 	// onIncludes, if set, is told of each file whose scan changed what it
 	// includes, or fails to (see OnIncludes).
 	onIncludes func(uri string)
+	// afterScan is for tests (see SetAfterScanHook).
+	afterScan func(uri string)
 
 	// errByURI[uri] holds every preprocessing/parsing Diagnostic from
 	// uri's last scan -- see Diagnostics.
@@ -587,10 +589,15 @@ func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	}
 }
 
-// AfterScanHook, when set, is called by SetFile after it has scanned uri and
-// before it writes the result. It exists for tests, which use it to order a
-// scan against other events; production code leaves it nil.
-var AfterScanHook atomic.Pointer[func(uri string)]
+// SetAfterScanHook has hook called by this index's SetFile after it has scanned
+// uri and before it writes the result; nil calls nothing. It exists for tests,
+// which use it to order a scan against other events. It belongs to one index so
+// that a test never meets the scans of another test's server.
+func (ix *Index) SetAfterScanHook(hook func(uri string)) {
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
+	ix.afterScan = hook
+}
 
 // setFileOnce is one attempt of SetFile. It reports false, having written
 // nothing, if the settings changed while it scanned.
@@ -667,8 +674,11 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 	if resolver != nil {
 		includes = resolver.Resolved()
 	}
-	if hook := AfterScanHook.Load(); hook != nil {
-		(*hook)(uri)
+	ix.mu.RLock()
+	hook := ix.afterScan
+	ix.mu.RUnlock()
+	if hook != nil {
+		hook(uri)
 	}
 	stale, included := false, false
 	var onStale func()

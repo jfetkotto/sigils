@@ -12,12 +12,11 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
-	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
 // limitHarness is a semantic harness that records every message the client
-// is sent and counts the passes, whose PassHook makes them take slow (a
+// is sent and counts the passes, whose hook makes them take slow (a
 // fake-clock duration) while it is set.
 type limitHarness struct {
 	*semanticHarness
@@ -55,8 +54,8 @@ func newLimitHarness(t *testing.T) *limitHarness {
 			time.Sleep(d)
 		}
 	}
-	semantic.PassHook.Store(&hook)
-	t.Cleanup(func() { semantic.PassHook.Store(nil) })
+	h.s.sem.SetPassHook(hook)
+	t.Cleanup(func() { h.s.sem.SetPassHook(nil) })
 	return h
 }
 
@@ -164,7 +163,7 @@ func TestPassPastTheTimeLimit(t *testing.T) {
 							time.Sleep(time.Hour)
 						}
 					}
-					semantic.PassHook.Store(&hook)
+					h.s.sem.SetPassHook(hook)
 					h.s.publishDiagnostics(touched)
 				}
 				<-h.done
@@ -211,7 +210,7 @@ func TestPassPastTheTimeLimit(t *testing.T) {
 				}
 
 				// A change to the workspace checks it again.
-				semantic.PassHook.Store(nil)
+				h.s.sem.SetPassHook(nil)
 				h.slow.Store(0)
 				changeWhole(t, h.s, uri, 4, "module m(input logic a);\nendmodule\n")
 				<-h.done
