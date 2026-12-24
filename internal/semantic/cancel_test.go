@@ -46,3 +46,20 @@ func TestEditedCancelsAStalePass(t *testing.T) {
 		t.Errorf("a stale pass answered: %v", byFile)
 	}
 }
+
+// A pass hook sees the passes of the service it was set on only: a test counts
+// or holds up passes with it, while servers of earlier tests may still run some.
+func TestPassHookIsOneServices(t *testing.T) {
+	hooked := serviceFor(t, "file:///t.sv", "module m; endmodule")
+	other := serviceFor(t, "file:///t.sv", "module m; endmodule")
+	passes := 0
+	hooked.SetPassHook(func(bool) { passes++ })
+	other.Diagnostics()
+	if passes != 0 {
+		t.Error("the hook was called by another service's pass")
+	}
+	hooked.Diagnostics()
+	if passes != 1 {
+		t.Errorf("the hook was called %d times by its own service's pass, want 1", passes)
+	}
+}

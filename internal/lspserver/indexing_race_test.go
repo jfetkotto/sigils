@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -61,10 +60,10 @@ func (f *holdFixture) release(t *testing.T) {
 	f.h.wait(t)
 }
 
-// pauseScan makes the next scan of uri stop, after scanning and before
+// pauseScan makes the next scan of uri by s stop, after scanning and before
 // writing, until the returned proceed is called; paused is closed when it
 // stops.
-func pauseScan(t *testing.T, uri string) (paused <-chan struct{}, proceed func()) {
+func pauseScan(t *testing.T, s *Server, uri string) (paused <-chan struct{}, proceed func()) {
 	t.Helper()
 	stopped, resume := make(chan struct{}), make(chan struct{})
 	var armed atomic.Bool
@@ -75,8 +74,8 @@ func pauseScan(t *testing.T, uri string) (paused <-chan struct{}, proceed func()
 			<-resume
 		}
 	}
-	sv.AfterScanHook.Store(&hook)
-	t.Cleanup(func() { sv.AfterScanHook.Store(nil) })
+	s.index.SetAfterScanHook(hook)
+	t.Cleanup(func() { s.index.SetAfterScanHook(nil) })
 	var once sync.Once
 	proceed = func() { once.Do(func() { close(resume) }) }
 	t.Cleanup(proceed)
@@ -93,7 +92,7 @@ func TestOpenScannedBeforeSetupIsScannedAgain(t *testing.T) {
 		if inWorkspace {
 			uri, text = f.topURI, f.top
 		}
-		paused, proceed := pauseScan(t, uri)
+		paused, proceed := pauseScan(t, f.h.s, uri)
 		var wg sync.WaitGroup
 		wg.Go(func() { openText(t, f.h.s, uri, text) })
 		<-paused
@@ -116,7 +115,7 @@ func TestReopenDuringReleaseKeepsBuffer(t *testing.T) {
 	f := newHoldFixture(t)
 	openText(t, f.h.s, f.looseURI, f.loose)
 	closeDoc(t, f.h.s, f.looseURI)
-	paused, proceed := pauseScan(t, f.looseURI)
+	paused, proceed := pauseScan(t, f.h.s, f.looseURI)
 	close(f.d.release)
 	<-paused // the release's scan of loose.sv from disk
 	const edited = "module loose;\n  wire q = ;\nendmodule\n"

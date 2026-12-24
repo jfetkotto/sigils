@@ -2937,3 +2937,16 @@ func TestIncludedIgnoresReferenceIncluders(t *testing.T) {
 		t.Errorf("a reference includer does not hold the header's text for the design, got %v", got)
 	}
 }
+
+// A scan hook sees the scans of the index it was set on only: a test pauses or
+// counts scans with it, while servers of earlier tests may still scan files.
+func TestAfterScanHookIsOneIndexs(t *testing.T) {
+	hooked, other := NewIndex(), NewIndex()
+	var scanned []string
+	hooked.SetAfterScanHook(func(uri string) { scanned = append(scanned, uri) })
+	other.SetFile("file:///other.sv", "module other;\nendmodule\n")
+	hooked.SetFile("file:///own.sv", "module own;\nendmodule\n")
+	if want := []string{"file:///own.sv"}; !slices.Equal(scanned, want) {
+		t.Errorf("the hook was called for %q, want %q", scanned, want)
+	}
+}

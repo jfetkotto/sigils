@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/jfetkotto/svparse/v2/ast"
@@ -81,6 +80,8 @@ type Service struct {
 
 	// limits bound how long a pass runs (see SetPassLimits); guarded by cfgMu.
 	limits PassLimits
+	// passHook is for tests (see SetPassHook); guarded by cfgMu.
+	passHook func(full bool)
 
 	// runMu guards the pass now running, so Edited can cancel it, and the
 	// record of the last pass given up for running past limits.Abandon:
@@ -659,10 +660,16 @@ func (s *Service) diagnosticsFor(files map[string]bool) (byFile map[string][]dia
 	return byFile, s.gen
 }
 
-// PassHook, when set, is called by each pass once Edited can cancel it, with
-// whether it is the full pass. It exists for tests, which use it to make an
-// edit land while a pass runs; production code leaves it nil.
-var PassHook atomic.Pointer[func(full bool)]
+// SetPassHook has hook called by each of this service's passes once Edited can
+// cancel it, with whether it is the full pass; nil calls nothing. It exists for
+// tests, which use it to make an edit land while a pass runs. It belongs to one
+// service so that a test never meets the passes of another test's server.
+func (s *Service) SetPassHook(hook func(full bool)) {
+	s = s.checker
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.passHook = hook
+}
 
 // computeLocked runs the checks over files (all, if nil) and groups what they
 // find by file. ok is false if an edit cancelled it, or it ran past the limit
@@ -678,8 +685,11 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 		}
 		done()
 	}()
-	if hook := PassHook.Load(); hook != nil {
-		(*hook)(files == nil)
+	s.cfgMu.Lock()
+	hook := s.passHook
+	s.cfgMu.Unlock()
+	if hook != nil {
+		hook(files == nil)
 	}
 	var set diag.Set
 	want := func(ds []diag.Diagnostic) {

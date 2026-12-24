@@ -11,7 +11,6 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
-	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
 
@@ -306,8 +305,8 @@ func TestEditDuringTheFollowUpFullPass(t *testing.T) {
 				<-release
 			}
 		}
-		semantic.PassHook.Store(&hook)
-		t.Cleanup(func() { semantic.PassHook.Store(nil) })
+		h.s.sem.SetPassHook(hook)
+		t.Cleanup(func() { h.s.sem.SetPassHook(nil) })
 
 		openText(t, h.s, openURI, "module leaf(input a);\nendmodule\n")
 		touched := h.s.index.SetFile(userURI, "module user;\n  logic x;\n  leaf l(.a(x));\nendmodule\n")
