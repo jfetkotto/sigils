@@ -87,12 +87,14 @@ type Service struct {
 	// record of the last pass given up for running past limits.Abandon:
 	// gaveUp says there is one, for generation gaveUpGen under settings
 	// gaveUpCfg. No pass runs again over the same workspace and settings.
+	// stopped says none is wanted any more (see Stop).
 	runMu      sync.Mutex
 	cancelRun  context.CancelFunc
 	runningGen uint64
 	gaveUp     bool
 	gaveUpGen  uint64
 	gaveUpCfg  uint64
+	stopped    bool
 
 	nav    *navIndex // see navigate.go
 	navGen uint64
@@ -523,9 +525,21 @@ func (s *Service) Edited() { s.checker.cancelStale() }
 func (s *Service) cancelStale() {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	if s.cancelRun != nil && s.generation != nil && s.generation() != s.runningGen {
+	if s.cancelRun != nil && (s.stopped || s.generation != nil && s.generation() != s.runningGen) {
 		s.cancelRun()
 	}
+}
+
+// Stop ends the pass now running, if any, and every one started later, as an
+// edit would: the server is shutting down and nobody will read the answer. It
+// does not wait for the pass, so the reply to the shutdown is not delayed.
+// Requests are still answered.
+func (s *Service) Stop() {
+	s = s.checker
+	s.runMu.Lock()
+	s.stopped = true
+	s.runMu.Unlock()
+	s.cancelStale()
 }
 
 // PassLimits bound how long a diagnostics pass runs. The limit only ends a
@@ -573,8 +587,8 @@ func (s *Service) Abandoned(gen uint64) bool {
 	return s.gaveUp && s.gaveUpGen == gen && s.gaveUpCfg == cfg
 }
 
-// running is a context for a pass over generation gen, cancelled by Edited,
-// and by the limit with errTooLong as its cause.
+// running is a context for a pass over generation gen, cancelled by Edited and
+// Stop, and by the limit with errTooLong as its cause.
 func (s *Service) running(gen uint64) (context.Context, func()) {
 	s.cfgMu.Lock()
 	l := s.limits

@@ -146,13 +146,18 @@ func (s *Server) Initialized(_ *glsp.Context, params *protocol.InitializedParams
 }
 
 // Shutdown records that shutdown was requested (see ShutdownReceived) and
-// stops the background indexer and file watcher.
+// stops the background indexer and file watcher, the pending timers and the
+// semantic pass: the client may take its time over exit, and until then they
+// would work on for nothing.
 func (s *Server) Shutdown(_ *glsp.Context) error {
 	s.mu.Lock()
 	s.shutdownReceived = true
 	cancel := s.watchCancel
 	if s.semTimer != nil {
 		s.semTimer.Stop()
+	}
+	if s.semFullTimer != nil {
+		s.semFullTimer.Stop()
 	}
 	if s.macroTimer != nil {
 		s.macroTimer.Stop()
@@ -161,6 +166,7 @@ func (s *Server) Shutdown(_ *glsp.Context) error {
 		t.Stop()
 	}
 	s.mu.Unlock()
+	s.sem.Stop()
 	if cancel != nil {
 		cancel()
 	}
