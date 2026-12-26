@@ -114,7 +114,7 @@ func TestRequestsAtOnceWithEdits(t *testing.T) {
 module m import p::*; (input logic a, output logic b); s_t s; logic [N-1:0] v;
   assign b = a; assign v = s.a;
 endmodule
-`
+` + "`define REG(n) logic n``_q;\nmodule r; `REG(foo) endmodule\n"
 	h := newSemanticHarness(t)
 	s := h.s
 	h.done = make(chan struct{}, 10000)
@@ -156,6 +156,15 @@ endmodule
 	})
 	run(func() {
 		_, _ = s.TextDocumentRename(nil, &protocol.RenameParams{TextDocumentPositionParams: at, NewName: "z"})
+	})
+	// A rename at a pasted macro argument expands the file again.
+	run(func() {
+		pos := at
+		pos.Position = protocol.Position{Line: 5, Character: 17}
+		_, err := s.TextDocumentRename(nil, &protocol.RenameParams{TextDocumentPositionParams: pos, NewName: "z"})
+		if err == nil {
+			t.Error("a rename at a pasted argument was not refused")
+		}
 	})
 	run(func() { _, _ = s.WorkspaceSymbol(nil, &protocol.WorkspaceSymbolParams{Query: "m"}) })
 	n := 0
