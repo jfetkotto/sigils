@@ -2,6 +2,7 @@ package lspserver
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -118,9 +119,10 @@ func TestSemanticRenameDeclinesWhenTheNameIsInAWithClause(t *testing.T) {
 }
 
 // renamedText renames the name at the position to "renamed" and returns the
-// text with the edits applied as a client would, in UTF-16 columns. Every edit
-// must replace exactly the word under the cursor, whichever search found it.
-func renamedText(t *testing.T, s *Server, uri, text string, line, char int) string {
+// text of uri with the edits applied as a client would, in UTF-16 columns, and
+// the error if the rename was refused. Every edit must replace exactly the word
+// under the cursor, whichever search found it, and no other file may change.
+func renamedText(t *testing.T, s *Server, uri, text string, line, char int) (string, error) {
 	t.Helper()
 	edit, err := s.TextDocumentRename(nil, &protocol.RenameParams{
 		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
@@ -129,11 +131,16 @@ func renamedText(t *testing.T, s *Server, uri, text string, line, char int) stri
 		},
 		NewName: "renamed",
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil && edit != nil {
+		t.Errorf("refused with %v, but with edits %v", err, edit.Changes)
 	}
 	if edit == nil {
-		return text
+		return text, err
+	}
+	for u, edits := range edit.Changes {
+		if u != uri {
+			t.Errorf("edits in %s: %v", u, edits)
+		}
 	}
 	word, _, _ := sv.WordAt(text, line, char)
 	edits := edit.Changes[uri]
@@ -157,17 +164,74 @@ func renamedText(t *testing.T, s *Server, uri, text string, line, char int) stri
 		}
 		lines[e.Range.Start.Line] = string(utf16.Decode(units[:start])) + e.NewText + string(utf16.Decode(units[end:]))
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), err
 }
 
-// A name a macro pastes together (LRM 22.5.1) is not in the source as spelled,
-// so its range in the model is longer than the argument it is placed at. Rename
-// must not write over what follows the argument. The model declines there and
-// the lexical search answers, which knows only the names as written.
-func TestSemanticRenameKeepsTheTextBesideAPastedName(t *testing.T) {
+// A rename that starts on a macro argument is refused, with and without the
+// model, when the macro pastes the argument into a longer name (LRM 22.5.1):
+// the design has no name spelled like the argument there.
+func TestRenameRefusesAPastedArgument(t *testing.T) {
 	const suffix = "`define REG(n) logic n``_q;\n"
-	const prefix = "`define REG(n) logic r_``n;\n"
+	tests := []struct {
+		name       string
+		text       string
+		line, char int
+	}{
+		{"used nowhere else", suffix + "module t;\n  `REG(foo) logic b;\nendmodule\n", 2, 8},
+		{"at the end of a line", suffix + "module t;\n  `REG(foo)\n  logic b;\nendmodule\n", 2, 8},
+		{"after non-ASCII text", suffix + "module t;\n  /* \U0001F600 */ `REG(foo) logic b;\nendmodule\n", 2, 18},
+		{"also written out", suffix + "module t;\n  `REG(foo) logic b;\n  assign foo_q = 1;\nendmodule\n", 2, 8},
+		{"also a symbol", suffix + "module t;\n  logic foo;\n  `REG(foo) logic b;\n  assign foo = 1;\nendmodule\n", 3, 8},
+		{"prefix", "`define REG(n) logic r_``n;\nmodule t;\n  `REG(foo) logic b;\n  assign r_foo = 1;\nendmodule\n", 2, 8},
+		{"prefix and suffix", "`define REG(n) logic r_``n``_q;\nmodule t;\n  `REG(foo) logic b;\nendmodule\n", 2, 8},
+		{"pasted and plain", "`define REG(n) logic n, n``_q;\nmodule t;\n  `REG(foo) logic b;\n  assign foo = 1;\nendmodule\n", 2, 8},
+		{"call over several lines", "`define REG(w, n) logic [w-1:0] n``_q;\nmodule t;\n  `REG(\n    4,\n    foo\n  )\nendmodule\n", 4, 5},
+	}
+	for _, tt := range tests {
+		for _, semantic := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, semantic %v", tt.name, semantic), func(t *testing.T) {
+				s := renameServer(t, semantic, map[string]string{
+					"file:///r.sv":     tt.text,
+					"file:///other.sv": "module other;\n  logic foo;\n  assign foo = 1;\nendmodule\n",
+				})
+				got, err := renamedText(t, s, "file:///r.sv", tt.text, tt.line, tt.char)
+				if err == nil {
+					t.Fatalf("not refused, got:\n%s", got)
+				}
+				if want := `cannot rename "foo": the macro REG builds a longer name from it`; err.Error() != want {
+					t.Errorf("got error %q, want %q", err, want)
+				}
+			})
+		}
+	}
+}
+
+// The macro is found where the scan finds it, in an included header.
+func TestRenameRefusesAnArgumentPastedByAnIncludedMacro(t *testing.T) {
+	dir := t.TempDir()
+	writeFileT(t, filepath.Join(dir, "defs.svh"), "`define REG(n) logic n``_q;\n`define PLAIN(n) logic n;\n")
+	uri := pathToURI(filepath.Join(dir, "r.sv"))
+	const text = "`include \"defs.svh\"\nmodule t;\n  `REG(foo) `PLAIN(bar)\nendmodule\n"
+	s := newTestServer()
+	s.index.SetIncludeResolverFactory(newBufferedIncludeResolverFactory(nil, newIncludeCache(), nil))
+	openText(t, s, uri, text)
+	if got, err := renamedText(t, s, uri, text, 2, 8); err == nil {
+		t.Errorf("not refused, got:\n%s", got)
+	}
+	got, err := renamedText(t, s, uri, text, 2, 20)
+	if want := strings.Replace(text, "bar", "renamed", 1); err != nil || got != want {
+		t.Errorf("got %v:\n%s\nwant:\n%s", err, got, want)
+	}
+}
+
+// Every other rename beside a paste goes on as before: from an argument that is
+// only passed through, and from outside the call. An edit replaces the whole
+// word and nothing after it, though the model's range for a pasted name is
+// longer than the argument it is placed at.
+func TestRenameStillWorksBesideAPaste(t *testing.T) {
+	const suffix = "`define REG(n) logic n``_q;\n"
 	const plain = "`define REG(n) logic n;\n"
+	const both = "`define FF(q, d) logic q``_q; assign q``_q = d;\n"
 	tests := []struct {
 		name       string
 		text       string
@@ -175,49 +239,14 @@ func TestSemanticRenameKeepsTheTextBesideAPastedName(t *testing.T) {
 		want       string
 	}{
 		{
-			"pasted and used nowhere else",
-			suffix + "module t;\n  `REG(foo) logic b;\nendmodule\n", 2, 8,
-			suffix + "module t;\n  `REG(renamed) logic b;\nendmodule\n",
-		},
-		{
-			"pasted at the end of a line",
-			suffix + "module t;\n  `REG(foo)\n  logic b;\nendmodule\n", 2, 8,
-			suffix + "module t;\n  `REG(renamed)\n  logic b;\nendmodule\n",
-		},
-		{
-			"pasted after non-ASCII text",
-			suffix + "module t;\n  /* \U0001F600 */ `REG(foo) logic b;\nendmodule\n", 2, 18,
-			suffix + "module t;\n  /* \U0001F600 */ `REG(renamed) logic b;\nendmodule\n",
-		},
-		{
-			"pasted and written out, from the argument",
-			suffix + "module t;\n  `REG(foo) logic b;\n  assign foo_q = 1;\nendmodule\n", 2, 8,
-			suffix + "module t;\n  `REG(renamed) logic b;\n  assign foo_q = 1;\nendmodule\n",
-		},
-		{
-			"pasted and written out, from the written name",
+			"from the written pasted name",
 			suffix + "module t;\n  `REG(foo) logic b;\n  assign foo_q = 1;\nendmodule\n", 3, 10,
 			suffix + "module t;\n  `REG(foo) logic b;\n  assign renamed = 1;\nendmodule\n",
 		},
 		{
-			"argument also a symbol of the module, from the argument",
-			suffix + "module t;\n  logic foo;\n  `REG(foo) logic b;\n  assign foo = 1;\nendmodule\n", 3, 8,
-			suffix + "module t;\n  logic renamed;\n  `REG(renamed) logic b;\n  assign renamed = 1;\nendmodule\n",
-		},
-		{
-			"argument also a symbol of the module, from the symbol",
+			"from a symbol spelled like the argument",
 			suffix + "module t;\n  logic foo;\n  `REG(foo) logic b;\n  assign foo = 1;\nendmodule\n", 2, 9,
 			suffix + "module t;\n  logic renamed;\n  `REG(foo) logic b;\n  assign renamed = 1;\nendmodule\n",
-		},
-		{
-			"prefix paste, from the argument",
-			prefix + "module t;\n  `REG(foo) logic b;\n  assign r_foo = 1;\nendmodule\n", 2, 8,
-			prefix + "module t;\n  `REG(renamed) logic b;\n  assign r_foo = 1;\nendmodule\n",
-		},
-		{
-			"prefix paste, from the written name",
-			prefix + "module t;\n  `REG(foo) logic b;\n  assign r_foo = 1;\nendmodule\n", 3, 10,
-			prefix + "module t;\n  `REG(foo) logic b;\n  assign renamed = 1;\nendmodule\n",
 		},
 		{
 			"argument passed through, from the argument",
@@ -229,14 +258,39 @@ func TestSemanticRenameKeepsTheTextBesideAPastedName(t *testing.T) {
 			plain + "module t;\n  `REG(foo) logic b;\n  assign foo = 1;\nendmodule\n", 3, 10,
 			plain + "module t;\n  `REG(renamed) logic b;\n  assign renamed = 1;\nendmodule\n",
 		},
+		{
+			"plain argument beside a pasted one",
+			both + "module t;\n  logic foo;\n  `FF(bar, foo)\nendmodule\n", 3, 12,
+			both + "module t;\n  logic renamed;\n  `FF(bar, renamed)\nendmodule\n",
+		},
+		{
+			"unknown macro",
+			"module t;\n  logic foo;\n  `NOSUCH(foo)\nendmodule\n", 2, 11,
+			"module t;\n  logic renamed;\n  `NOSUCH(renamed)\nendmodule\n",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := renameServer(t, true, map[string]string{"file:///r.sv": tt.text})
-			if got := renamedText(t, s, "file:///r.sv", tt.text, tt.line, tt.char); got != tt.want {
+			got, err := renamedText(t, s, "file:///r.sv", tt.text, tt.line, tt.char)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
 				t.Errorf("got:\n%s\nwant:\n%s", got, tt.want)
 			}
 		})
+	}
+}
+
+// The model places a pasted name at its argument, with a range longer than it.
+// Rename must not take that range from the model even when asked directly, as
+// it is for a macro the server cannot tell pastes.
+func TestSemanticRenameLocationsDeclinesALongerRange(t *testing.T) {
+	const text = "`define REG(n) logic n``_q;\nmodule t;\n  `REG(foo) logic b;\nendmodule\n"
+	s := renameServer(t, true, map[string]string{"file:///r.sv": text})
+	if locs, ok := s.semanticRenameLocations("file:///r.sv", protocol.Position{Line: 2, Character: 8}, "foo"); ok {
+		t.Errorf("got %v, want it declined", locs)
 	}
 }
 
@@ -267,8 +321,9 @@ func TestSemanticRenameStillAnswersForWrittenNames(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			text := classes + tt.before
 			s := renameServer(t, true, map[string]string{"file:///r.sv": text})
-			if got, want := renamedText(t, s, "file:///r.sv", text, 1, 7), renamed+tt.after; got != want {
-				t.Errorf("got:\n%s\nwant:\n%s", got, want)
+			got, err := renamedText(t, s, "file:///r.sv", text, 1, 7)
+			if want := renamed + tt.after; err != nil || got != want {
+				t.Errorf("got %v:\n%s\nwant:\n%s", err, got, want)
 			}
 		})
 	}
@@ -279,7 +334,7 @@ func TestSemanticRenameStillAnswersForWrittenNames(t *testing.T) {
 func TestSemanticRenameLeavesAnEscapedNameAlone(t *testing.T) {
 	const text = "module t;\n  logic \\foo ;\n  assign \\foo = 1;\nendmodule\n"
 	s := renameServer(t, true, map[string]string{"file:///r.sv": text})
-	if got := renamedText(t, s, "file:///r.sv", text, 1, 10); got != text {
-		t.Errorf("got:\n%s\nwant it unchanged", got)
+	if got, err := renamedText(t, s, "file:///r.sv", text, 1, 10); err != nil || got != text {
+		t.Errorf("got %v:\n%s\nwant it unchanged", err, got)
 	}
 }

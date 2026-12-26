@@ -71,7 +71,8 @@ func excludeDeclarationSites(locs []protocol.Location, declLocs []sv.Location, h
 // relevant (always including declaration sites, unlike references). With
 // semanticNavigation on it uses the semantic model when that resolves the name
 // (semanticRenameLocations, which declines when any indexed file has a syntax
-// error or the name is used in a "with" clause); otherwise it uses what
+// error, the name is used in a "with" clause or a range is not exactly the
+// word being renamed); otherwise it uses what
 // scopedOccurrences finds. The scope restriction cuts down false
 // positives for module-internal names, but class/package members and
 // file-scope declarations still search the whole workspace (see
@@ -88,6 +89,11 @@ func excludeDeclarationSites(locs []protocol.Location, declLocs []sv.Location, h
 // that word in the whole workspace. A non-keyword word that simply
 // doesn't resolve to any declaration is NOT refused -- lexical,
 // workspace-wide rename of such a name is existing, intentional behavior.
+//
+// Refuses likewise when the cursor is on a macro argument that the macro
+// pastes into a longer name (sv.Index.MacroPastingWord): with "foo" in
+// "`REG(foo)" the design holds "foo_q", so there is no "foo" to rename, and
+// changing the argument would leave every written "foo_q" behind.
 func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenameParams) (*protocol.WorkspaceEdit, error) {
 	if !sv.IsIdentifier(params.NewName) {
 		return nil, fmt.Errorf("%q is not a valid identifier", params.NewName)
@@ -106,11 +112,15 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 	if sv.IsKeyword(word) {
 		return nil, fmt.Errorf("cannot rename %q: it is a SystemVerilog keyword", word)
 	}
+	toks := s.tokensFor(params.TextDocument.URI, text)
+	if macro, pasted := s.index.MacroPastingWord(params.TextDocument.URI, text, toks, line, start, word); pasted {
+		return nil, fmt.Errorf("cannot rename %q: the macro %s builds a longer name from it", word, macro)
+	}
 	qualifier, hasQualifier := sv.QualifierAt(text, line, start)
 
 	locs, ok := s.semanticRenameLocations(params.TextDocument.URI, params.Position, word)
 	if !ok {
-		locs = s.scopedOccurrences(s.tokensFor(params.TextDocument.URI, text), text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
+		locs = s.scopedOccurrences(toks, text, params.TextDocument.URI, line, character, start, word, qualifier, hasQualifier)
 	}
 	if len(locs) == 0 {
 		return nil, nil
