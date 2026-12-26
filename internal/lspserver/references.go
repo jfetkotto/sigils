@@ -133,8 +133,10 @@ func (s *Server) TextDocumentRename(_ *glsp.Context, params *protocol.RenamePara
 //   - the name is written in a "with" clause somewhere, where it is looked up
 //     in the object's class first (LRM 18.7) and the model's answer for it can
 //     be either symbol;
-//   - a location is not a token spelled word, so a position would be rewritten
-//     into the middle of other text.
+//   - a location is not exactly a token spelled word, start and end, so the
+//     edit would write into the middle of other text or over what follows. The
+//     end matters for a name a macro pastes together (LRM 22.5.1): "foo_q" made
+//     from the argument "foo" is placed at the argument but is longer than it.
 //
 // On top of the model's references it keeps the member selects of that name
 // the model could not resolve, and for a function or task argument the sites
@@ -174,7 +176,7 @@ func (s *Server) semanticRenameLocations(uri string, pos protocol.Position, word
 			texts[l.URI] = text
 		}
 		got, start, found := sv.WordAt(text, int(l.Range.Start.Line), int(l.Range.Start.Character))
-		if !found || got != word || start != int(l.Range.Start.Character) {
+		if !found || got != word || start != int(l.Range.Start.Character) || start+sv.UTF16Len(got) != int(l.Range.End.Character) {
 			return nil, false
 		}
 		out = append(out, l)
