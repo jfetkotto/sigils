@@ -24,7 +24,14 @@ const pasteProbe = "sigils_paste_probe_7d1c"
 // follows redefinitions, includes, defaults and calls passed on to other
 // macros as the scan itself does. Whatever is not expanded (an unknown macro, a
 // call in an inactive `ifdef branch) is not known to paste, and is reported as
-// not doing so, as is a paste that only ends up inside a string.
+// not doing so, as is a paste that only ends up inside a string or a number, or
+// only in the name of an `undef.
+//
+// A header is expanded alone, under the macros in force at the end of the file
+// that includes it (none of them when macros are not carried between files). A
+// macro that file has undefined by then is therefore not seen to paste. Neither
+// is one whose body tests the argument itself with `ifdef, since the probe is
+// not a defined macro.
 //
 // toks is text already lexed. The file is expanded only for a word that is
 // inside a macro call.
