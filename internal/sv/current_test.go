@@ -86,3 +86,46 @@ func TestScanIsCurrentForAnIncludedHeader(t *testing.T) {
 		t.Error("the includer's scan should be out of date once the header changed")
 	}
 }
+
+// Reference membership changes the trees a semantic view sees even
+// before any file is scanned again.
+func TestReferenceScopeGeneration(t *testing.T) {
+	ix := NewIndex()
+	const uri = "file:///ref.sv"
+	ix.SetFile(uri, "module m; endmodule\n")
+	check := func(change func(), changed bool) {
+		t.Helper()
+		before := ix.ASTGeneration()
+		change()
+		if after := ix.ASTGeneration(); (after != before) != changed {
+			t.Errorf("generation %d to %d, want changed=%t", before, after, changed)
+		}
+	}
+	ref := func() { ix.SetFileScope(uri, FileScope{Reference: true}) }
+	check(ref, true)
+	check(ref, false)
+	check(func() { ix.SetFileScope(uri, FileScope{}) }, true)
+	check(ix.ClearFileScopes, false)
+	check(ref, true)
+	check(ix.ClearFileScopes, true)
+}
+
+// A re-read can change the scan settings without changing the membership
+// of the design. Switching which file is a reference must change both.
+func TestReplaceReferenceScopes(t *testing.T) {
+	ix := NewIndex()
+	const a, b, text = "file:///a.sv", "file:///b.sv", "module m; endmodule\n"
+	ix.SetFileScope(a, FileScope{Reference: true})
+	ix.SetFile(a, text)
+	ix.SetFile(b, text)
+	gen := ix.ASTGeneration()
+	ix.SetFileScopes(map[string]FileScope{a: {Reference: true, Macros: map[string]string{"X": ""}}})
+	if ix.ASTGeneration() != gen || ix.ScanIsCurrent(a, text) {
+		t.Error("changed macros should invalidate the scan but leave the trees alone")
+	}
+	ix.SetFileScopes(map[string]FileScope{b: {Reference: true}})
+	snap := ix.Snapshot()
+	if snap.Generation == gen || len(snap.Files) != 1 || snap.Files[0].Path != a {
+		t.Errorf("after switching reference files, got %+v", snap)
+	}
+}

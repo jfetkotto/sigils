@@ -204,11 +204,9 @@ func (s *Server) refreshSemantic() {
 		s.mu.Unlock()
 		return
 	}
-	s.mu.Unlock()
 	if done := s.semanticDone; done != nil {
 		defer done()
 	}
-	s.mu.Lock()
 	dirty := s.semDirty
 	s.semDirty = make(map[string]bool)
 	scoped := !s.semForceFull && s.semHaveFull && len(dirty) > 0 && s.semLastFull > s.semScopedAfter
@@ -244,20 +242,7 @@ func (s *Server) refreshSemantic() {
 func (s *Server) refreshFull(followUp bool) {
 	start := time.Now()
 	byFile, gen := s.sem.Diagnostics()
-	if byFile == nil || gen != s.index.ASTGeneration() {
-		if byFile == nil && s.gaveUp() {
-			return
-		}
-		if followUp {
-			s.armFullPass()
-			return
-		}
-		// The index changed while the checks ran: discard the result, and make
-		// sure the retry is a full pass.
-		s.mu.Lock()
-		s.semForceFull = true
-		s.mu.Unlock()
-		s.scheduleSemantic()
+	if byFile == nil && s.gaveUp() {
 		return
 	}
 	fresh := make(map[string][]shownDiagnostic, len(byFile))
@@ -265,7 +250,20 @@ func (s *Server) refreshFull(followUp bool) {
 		fresh[uri] = semanticDiagnostics(ds)
 	}
 
+	// A reading may have started after the timer passed the gate, even
+	// before the checker took its snapshot. Check again at commit time.
 	s.mu.Lock()
+	if byFile == nil || s.indexing > 0 || gen != s.index.ASTGeneration() {
+		if followUp {
+			s.mu.Unlock()
+			s.armFullPass()
+			return
+		}
+		s.semForceFull = true
+		s.mu.Unlock()
+		s.scheduleSemantic()
+		return
+	}
 	s.semLastFull, s.semHaveFull = time.Since(start), true
 	if s.semFullPending && s.semFullTimer != nil {
 		s.semFullTimer.Stop()
@@ -294,8 +292,8 @@ func (s *Server) refreshFull(followUp bool) {
 // was given up after a panic or timeout, for the pass the next change schedules.
 func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 	byFile, gen := s.sem.DiagnosticsFor(dirty)
-	if byFile == nil || gen != s.index.ASTGeneration() {
-		s.mu.Lock()
+	s.mu.Lock()
+	if byFile == nil || s.indexing > 0 || gen != s.index.ASTGeneration() {
 		for uri := range dirty {
 			s.semDirty[uri] = true
 		}
@@ -306,7 +304,6 @@ func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 		s.scheduleSemantic()
 		return false
 	}
-	s.mu.Lock()
 	var changed []string
 	for uri := range dirty {
 		ds := semanticDiagnostics(byFile[uri])
