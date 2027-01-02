@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="Sigils language server social preview"><rect width="1280" height="640" fill="#191724"></rect><g transform="translate(640 320) scale(1.7) translate(-200 -200)"><g transform="translate(200 200) scale(1.45) translate(-200 -138)">
+<g fill="none" stroke="#eb6f92" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+<path d="M140 120 Q120 120 120 140 V148 Q120 160 106 160 Q120 160 120 172 V180 Q120 200 140 200"></path>
+<path d="M260 120 Q280 120 280 140 V148 Q280 160 294 160 Q280 160 280 172 V180 Q280 200 260 200"></path>
+</g>
+<g fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter">
+<path d="M183 118 L166 101 V86 L158 78 V64"></path>
+<path d="M190 107 L180 97 V74 L172 66 V48"></path>
+<path d="M194 101 L187 94 V40"></path>
+<path d="M217 118 L232 103 V92 L240 84 V72"></path>
+<path d="M210 107 L220 97 V70 L228 62 V44"></path>
+<path d="M206 101 L213 94 V54"></path>
+</g>
+<g fill="#f6c177">
+<circle cx="158" cy="64" r="3"></circle>
+<circle cx="172" cy="48" r="3"></circle>
+<circle cx="187" cy="40" r="3"></circle>
+<circle cx="240" cy="72" r="3"></circle>
+<circle cx="228" cy="44" r="3"></circle>
+<circle cx="213" cy="54" r="3"></circle>
+</g>
+<g fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter">
+</g>
+<g fill="#f6c177">
+</g>
+<g fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter">
+<path d="M166 101 H140 L132 93 V80"></path>
+<path d="M232 103 H262 L270 95 V82"></path>
+<path d="M228 56 L244 40 H254"></path>
+<path d="M187 64 H196 L204 56 V36"></path>
+</g>
+<g fill="#f6c177">
+<circle cx="132" cy="80" r="3"></circle>
+<circle cx="270" cy="82" r="3"></circle>
+<circle cx="254" cy="40" r="3"></circle>
+<circle cx="204" cy="36" r="3"></circle>
+</g>
+<g fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="miter">
+<path d="M166 92 H150 V82"></path>
+<path d="M158 70 H142 V56"></path>
+<path d="M172 56 H160 V46"></path>
+<path d="M232 98 H250 V86"></path>
+<path d="M240 76 H256 V60"></path>
+</g>
+<g fill="#f6c177">
+<circle cx="150" cy="82" r="3"></circle>
+<circle cx="142" cy="56" r="3"></circle>
+<circle cx="160" cy="46" r="3"></circle>
+<circle cx="250" cy="86" r="3"></circle>
+<circle cx="256" cy="60" r="3"></circle>
+</g>
+<path d="M200 92 L222 126 H178 Z" fill="none" stroke="#f6c177" stroke-linejoin="round" stroke-linecap="round" stroke-width="5"></path>
+<path d="M200 126 V142" fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="round"></path>
+<path d="M148 173 V183 L152 187 H189 L193 183 V175 M252 173 V183 L248 187 H211 L207 183 V175" fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="round"></path>
+<path d="M142 147 V135 M154 147 V135 M246 150.75 V135 M258 150.75 V135" fill="none" stroke="#f6c177" stroke-width="2" stroke-linecap="butt" stroke-linejoin="round"></path>
+<g fill="none" stroke="#f6c177" stroke-linejoin="round" stroke-linecap="round" stroke-width="4">
+<path d="M187 168 Q200 158 213 168 Q212 152 200 142 Q188 152 187 168 Z M190 175 Q200 169 210 175"></path>
+<path d="M136 147 H160 V161 A12 12 0 0 1 136 161 Z"></path>
+<path d="M240 147 Q252 157 264 147 Q263 163 252 173 Q241 163 240 147 Z"></path>
+</g>
+<path d="M191 114 Q200 105 209 114 Q200 123 191 114 Z" fill="none" stroke="#f6c177" stroke-width="2.5" stroke-linejoin="round"></path>
+<circle cx="200" cy="114" r="2.8" fill="#f6c177"></circle>
+<circle cx="200" cy="83.5" r="5" fill="#191724" stroke="#f6c177" stroke-width="4"></circle>
+<circle cx="142" cy="135" r="3" fill="#f6c177"></circle>
+<circle cx="154" cy="135" r="3" fill="#f6c177"></circle>
+<circle cx="246" cy="135" r="3" fill="#f6c177"></circle>
+<circle cx="258" cy="135" r="3" fill="#f6c177"></circle>
+<g aria-hidden="true"><path d="M137.66 235.54Q134.16 235.54 129.89 234.24V229.49Q133.54 231.59 137.22 231.59Q141.04 231.59 141.04 229.32Q141.04 228.32 140.13 227.71Q139.22 227.1 137.03 226.63L135.53 226.3Q129.56 224.96 129.56 220.16Q129.56 217.08 131.77 215.4Q133.99 213.72 138.2 213.72Q139.83 213.72 141.44 214Q143.04 214.27 144.75 214.87V219.62Q143.12 218.6 141.63 218.13Q140.13 217.67 138.55 217.67Q136.7 217.67 135.7 218.21Q134.7 218.75 134.7 219.66Q134.7 220.49 135.63 221.09Q136.57 221.7 138.67 222.18L140.43 222.61Q143.4 223.31 144.78 224.87Q146.16 226.43 146.16 228.99Q146.16 235.54 137.66 235.54Z M158.61 211.75Q158.05 211.75 158.05 211.19V205.96Q158.05 205.41 158.61 205.41H162.93Q163.49 205.41 163.49 205.96V211.19Q163.49 211.75 162.93 211.75ZM165.31 235.22Q161.45 235.22 159.75 233.19Q158.05 231.16 158.05 226.56V218.39H153.66V214.22H163.49V226.56Q163.49 228.97 164.26 230.01Q165.03 231.05 166.83 231.05H171.17V235.22Z M184.94 242.87Q181.41 242.87 178.11 241.85V236.86Q181.12 238.53 184.38 238.53Q186.81 238.53 187.92 237.45Q189.02 236.37 189.02 234.05V231.81Q187.42 234.74 183.75 234.74Q181.56 234.74 180.07 233.84Q178.57 232.94 177.66 231.45Q176.75 229.95 176.35 228.13Q175.94 226.32 175.94 224.46Q175.94 222.64 176.33 220.76Q176.72 218.88 177.6 217.26Q178.48 215.65 179.94 214.66Q181.39 213.68 183.53 213.68Q187.35 213.68 189.02 216.87L189.56 214.22H194.46V233.44Q194.46 238.43 192.21 240.65Q189.97 242.87 184.94 242.87ZM185.18 230.44Q186.87 230.44 187.94 228.71Q189.02 226.98 189.02 224.28Q189.02 221.57 187.95 219.85Q186.89 218.13 185.2 218.13Q183.51 218.13 182.44 219.85Q181.37 221.57 181.37 224.28Q181.37 226.98 182.43 228.71Q183.49 230.44 185.18 230.44Z M206.37 211.75Q205.81 211.75 205.81 211.19V205.96Q205.81 205.41 206.37 205.41H210.69Q211.25 205.41 211.25 205.96V211.19Q211.25 211.75 210.69 211.75ZM213.06 235.22Q209.2 235.22 207.51 233.19Q205.81 231.16 205.81 226.56V218.39H201.41V214.22H211.25V226.56Q211.25 228.97 212.02 230.01Q212.79 231.05 214.59 231.05H218.93V235.22Z" fill="#e0def4"></path><rect x="222.62" y="207" width="2.5" height="35" fill="#9ccfd8"></rect><path d="M241.5 235.15Q237.64 235.15 235.94 233.12Q234.24 231.08 234.24 226.48V210.3H228.73V206.13H239.68V226.48Q239.68 228.9 240.45 229.93Q241.22 230.97 243.02 230.97H247.36V235.15Z M262.05 235.54Q258.55 235.54 254.28 234.24V229.49Q257.94 231.59 261.61 231.59Q265.43 231.59 265.43 229.32Q265.43 228.32 264.52 227.71Q263.61 227.1 261.42 226.63L259.92 226.3Q253.95 224.96 253.95 220.16Q253.95 217.08 256.16 215.4Q258.38 213.72 262.59 213.72Q264.23 213.72 265.83 214Q267.44 214.27 269.14 214.87V219.62Q267.51 218.6 266.02 218.13Q264.52 217.67 262.95 217.67Q261.09 217.67 260.09 218.21Q259.09 218.75 259.09 219.66Q259.09 220.49 260.02 221.09Q260.96 221.7 263.06 222.18L264.82 222.61Q267.79 223.31 269.17 224.87Q270.55 226.43 270.55 228.99Q270.55 235.54 262.05 235.54Z" fill="#e0def4" fill-opacity="0.42"></path></g>
+</g>
+</g></svg>
