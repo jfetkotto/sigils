@@ -1121,6 +1121,8 @@ func TestLexicalTypeDeclarationOrder(t *testing.T) {
 		{"same line", "typedef int t;\nclass C;\n  typedef t t;\nendclass", 2, 10, 0, "typedef int t"},
 		{"inner", "typedef int t;\nmodule m;\n  typedef byte t;\n  t x;\nendmodule", 3, 2, 2, "typedef byte t"},
 		{"import", "package p; typedef int t; endpackage\nimport p::*;\nmodule m;\n  t x;\n  typedef byte t;\nendmodule", 3, 2, 0, "typedef int t"},
+		{"nearer import", "typedef int t;\npackage p; typedef byte t; endpackage\nmodule m; import p::t;\nclass c;\n  t x;\n  typedef string t;\nendclass endmodule", 4, 2, 1, "typedef byte t"},
+		{"nearer of two imports", "package q; typedef int t; endpackage\npackage p; typedef byte t; endpackage\nimport q::*; module m; import p::t;\nclass c;\n  t x;\n  typedef string t;\nendclass endmodule", 4, 2, 1, "typedef byte t"},
 		{"later import", "package p; typedef int t; endpackage\npackage q; typedef byte t; endpackage\nimport p::*;\nmodule m;\n  t x;\n  import q::*;\nendmodule", 4, 2, 0, "typedef int t"},
 		{"class", "typedef int t;\nmodule m;\n  t x;\n  class t; endclass\nendmodule", 2, 2, 0, "typedef int t"},
 		{"type parameter", "typedef int t;\nmodule m;\n  t x;\n  localparam type t = byte;\nendmodule", 2, 2, 0, "typedef int t"},
@@ -1138,5 +1140,17 @@ func TestLexicalTypeDeclarationOrder(t *testing.T) {
 				t.Errorf("hover %v, want %q", h, tt.decl)
 			}
 		})
+	}
+}
+
+// Equally close wildcard imports remain ambiguous even when an outer
+// scope also supplies a type of that name.
+func TestLexicalTypeImportsAtSameDepth(t *testing.T) {
+	const uri = "file:///order.sv"
+	s := newTestServer()
+	openText(t, s, uri, "typedef int t;\npackage p; typedef byte t; endpackage\npackage q; typedef bit t; endpackage\nmodule m; import p::*; import q::*;\n  t x;\nendmodule")
+	got := definitionAt(t, s, uri, 4, 2)
+	if len(got) != 2 || got[0].Range.Start.Line != 1 || got[1].Range.Start.Line != 2 {
+		t.Errorf("definition %v, want both imported types", got)
 	}
 }
