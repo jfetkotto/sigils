@@ -266,3 +266,74 @@ func TestGiveUpMessageNamesTheLimit(t *testing.T) {
 		})
 	}
 }
+
+// A panic will recur on the same input. Even a full pass already waiting
+// after a scoped pass must leave that input alone.
+func TestPassPanic(t *testing.T) {
+	for _, kind := range []string{"full", "scoped"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const uri = "file:///m.sv"
+				h := newLimitHarness(t)
+				openText(t, h.s, uri, inputDriven)
+				h.wait(t)
+				if kind == "scoped" {
+					h.s.mu.Lock()
+					h.s.semScopedAfter = -1
+					h.s.mu.Unlock()
+					changeWhole(t, h.s, uri, 2, inputDriven+"// arm full pass\n")
+					h.wait(t)
+				}
+				h.passes.Store(0)
+				from := h.mark()
+				h.s.sem.SetPassHook(func(full bool) {
+					if h.passes.Add(1) == 1 && full != (kind == "full") {
+						t.Errorf("unexpected pass for %s: full=%v", kind, full)
+					}
+					panic("broken pass")
+				})
+				changeWhole(t, h.s, uri, 3, inputDriven+"// edited\n")
+				h.wait(t)
+				if !h.s.sem.Abandoned(h.s.index.ASTGeneration()) {
+					h.s.sem.SetPassHook(nil)
+					h.settle()
+					t.Fatal("panic did not abandon the generation")
+				}
+				h.s.scheduleSemantic()
+				h.s.armFullPass()
+				h.s.mu.Lock()
+				armed := h.s.semFullPending || h.s.semForceFull || h.s.semTimer.Stop()
+				h.s.mu.Unlock()
+				if armed || h.since(from)["pub"] != 0 {
+					t.Error("panic armed another pass or published diagnostics")
+				}
+				if n := h.settle(); n != 0 || h.passes.Load() != 1 {
+					t.Fatalf("%d retries after panic, %d attempts", n, h.passes.Load())
+				}
+				if got := diagnosticCodes(h.diagnostics(uri)); !slices.Equal(got, []string{"assign-to-input"}) {
+					t.Fatalf("lost earlier diagnostics: %v", got)
+				}
+				h.s.sem.SetCheckAssignments(true)
+				h.s.scheduleSemantic()
+				if n := h.settle(); n != 1 || h.passes.Load() != 2 {
+					t.Fatalf("%d passes after settings change, %d attempts", n, h.passes.Load())
+				}
+				logs := h.messages("log")
+				if len(logs) != 2 || len(h.messages("show")) != 0 {
+					t.Fatalf("want one log per panic and no pop-ups, got %v", h.msgs)
+				}
+				for _, m := range logs {
+					if !strings.Contains(m, "panic") || strings.Contains(m, "semanticTimeLimit") {
+						t.Errorf("unexpected log: %s", m)
+					}
+				}
+				h.s.sem.SetPassHook(nil)
+				changeWhole(t, h.s, uri, 4, "module m; endmodule\n")
+				h.wait(t)
+				if got := h.diagnostics(uri); len(got) != 0 {
+					t.Errorf("after recovery: %v", got)
+				}
+			})
+		})
+	}
+}

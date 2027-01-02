@@ -69,7 +69,7 @@ func (s *Server) setPassLimit(cfg workspace.Config) {
 		source = fmt.Sprintf("semanticTimeLimit in %s", workspace.ConfigFileName)
 	}
 	s.mu.Lock()
-	s.semGaveUpShown, s.semGaveUpLogged = false, false // a new session shows it again
+	s.semGaveUpShown, s.semGaveUpLogged = false, nil // a new session shows it again
 	s.semLimit, s.semLimitSource = limit, source
 	s.mu.Unlock()
 	s.sem.SetPassLimits(semantic.PassLimits{Notice: semanticNotice, Slow: s.slowPass, Abandon: limit})
@@ -89,34 +89,40 @@ func (s *Server) slowPass(elapsed time.Duration) {
 	}
 }
 
-// gaveUp reports whether the semantic pass over the index as it is now was
-// given up for running past the time limit; if so it must not be scheduled
-// again, as it would only run as long again. The first time for a
-// generation it tells the user which limit applied and where it came from,
-// and how to change it, with window/logMessage, and the first time in a
-// session also with window/showMessage: a design that always runs past the
-// limit would otherwise pop up a message after every edit. A new generation
-// of the index (an edit, a change on disk to a file that is not open, a
-// reading again of the workspace) is checked again; saving an open file
-// changes nothing in the index, so it does not.
+// A failure may leave timers waiting from earlier edits. Stop those as
+// well as suppressing retries, without interfering with a newer generation.
 func (s *Server) gaveUp() bool {
-	gen := s.index.ASTGeneration()
-	if !s.sem.Abandoned(gen) {
+	s.mu.Lock()
+	failure := s.sem.Abandonment(s.index.ASTGeneration())
+	if failure == nil {
+		s.mu.Unlock()
 		return false
 	}
-	s.mu.Lock()
-	said := s.semGaveUpLogged && s.semGaveUpGen == gen
-	show := !s.semGaveUpShown
-	s.semGaveUpGen, s.semGaveUpLogged, s.semGaveUpShown = gen, true, true
-	limit, source := s.semLimit, s.semLimitSource
-	s.mu.Unlock()
-	if said {
+	if s.semTimer != nil {
+		s.semTimer.Stop()
+	}
+	if s.semFullTimer != nil {
+		s.semFullTimer.Stop()
+	}
+	s.semFullPending, s.semForceFull = false, false
+	if s.semGaveUpLogged == failure {
+		s.mu.Unlock()
 		return true
 	}
-	msg := fmt.Sprintf("the semantic diagnostics were given up after running for longer than %s (%s). "+
-		"The diagnostics already shown are kept, and the checks run again after the next edit, change on disk to a file that is not open, or reading of the workspace. "+
-		"To allow longer, set semanticTimeLimit in %s (for example \"semanticTimeLimit: 2m\"), or 0 for no limit, and restart the language server, which reads the setting when it starts",
-		limit, source, workspace.ConfigFileName)
+	s.semGaveUpLogged = failure
+	show := !failure.Panicked() && !s.semGaveUpShown
+	if show {
+		s.semGaveUpShown = true
+	}
+	limit, source := s.semLimit, s.semLimitSource
+	s.mu.Unlock()
+	msg := "the semantic diagnostics stopped after an internal panic. The diagnostics already shown are kept and the checks run again when the workspace or settings change."
+	if !failure.Panicked() {
+		msg = fmt.Sprintf("the semantic diagnostics were given up after running for longer than %s (%s). "+
+			"The diagnostics already shown are kept, and the checks run again after the next edit, change on disk to a file that is not open, or reading of the workspace. "+
+			"To allow longer, set semanticTimeLimit in %s (for example \"semanticTimeLimit: 2m\"), or 0 for no limit, and restart the language server, which reads the setting when it starts",
+			limit, source, workspace.ConfigFileName)
+	}
 	s.log.Warning(msg)
 	if notify := s.getNotify(); notify != nil {
 		notify(protocol.ServerWindowLogMessage, &protocol.LogMessageParams{Type: protocol.MessageTypeWarning, Message: "sigils: " + msg})
@@ -139,7 +145,7 @@ func (s *Server) scheduleSemantic() {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.shutdownReceived || !s.cfg.SemanticDiagnosticsEnabled() || s.indexing > 0 {
+	if s.shutdownReceived || !s.cfg.SemanticDiagnosticsEnabled() || s.indexing > 0 || s.sem.Abandoned(s.index.ASTGeneration()) {
 		return
 	}
 	if s.semFullPending && s.semFullTimer != nil {
@@ -157,13 +163,17 @@ func (s *Server) scheduleSemantic() {
 func (s *Server) armFullPass() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.shutdownReceived {
+	if s.shutdownReceived || s.sem.Abandoned(s.index.ASTGeneration()) {
 		return
 	}
 	s.semFullPending = true
 	if s.semFullTimer == nil {
 		s.semFullTimer = time.AfterFunc(s.semFullDelay, func() {
 			s.mu.Lock()
+			if !s.semFullPending {
+				s.mu.Unlock()
+				return
+			}
 			s.semForceFull, s.semFullPending = true, false
 			s.mu.Unlock()
 			s.refreshSemantic()
@@ -182,7 +192,8 @@ func (s *Server) armFullPass() {
 // armed to follow once the edits stop. Otherwise it is the full pass.
 func (s *Server) refreshSemantic() {
 	s.mu.Lock()
-	if s.shutdownReceived { // the timer had fired by the time Shutdown stopped it
+	// A timer may have fired just before Shutdown or gaveUp stopped it.
+	if s.shutdownReceived || s.sem.Abandoned(s.index.ASTGeneration()) {
 		s.mu.Unlock()
 		return
 	}
@@ -228,13 +239,12 @@ func (s *Server) refreshSemantic() {
 // followUp is set for the full pass that follows the open documents' pass at
 // once. Cancelled by an edit, that one only arms the full pass, as a scoped
 // pass does: the edit has scheduled its own pass, which should answer for the
-// edited file quickly rather than be made a full one. Given up at the time
-// limit, no pass is scheduled or armed: the next change to the workspace does
-// that.
+// edited file quickly rather than be made a full one. After a panic or timeout,
+// the next change to the workspace schedules the pass.
 func (s *Server) refreshFull(followUp bool) {
 	start := time.Now()
 	byFile, gen := s.sem.Diagnostics()
-	if gen != s.index.ASTGeneration() {
+	if byFile == nil || gen != s.index.ASTGeneration() {
 		if byFile == nil && s.gaveUp() {
 			return
 		}
@@ -281,7 +291,7 @@ func (s *Server) refreshFull(followUp bool) {
 // refreshScoped analyses only the files in dirty and publishes those that
 // changed, then, if arm is set, arms the full pass. It reports whether the
 // pass completed; if not, dirty is kept for the pass it schedules, or, if it
-// was given up at the time limit, for the pass the next change schedules.
+// was given up after a panic or timeout, for the pass the next change schedules.
 func (s *Server) refreshScoped(dirty map[string]bool, arm bool) bool {
 	byFile, gen := s.sem.DiagnosticsFor(dirty)
 	if byFile == nil || gen != s.index.ASTGeneration() {
