@@ -88,18 +88,21 @@ func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discov
 	// A reference file is scanned under the macros and include directories of
 	// the filelist that reached it, and stays out of the semantic model; see
 	// sv.FileScope.
-	s.index.ClearFileScopes()
+	scopes := make(map[string]sv.FileScope)
 	references := 0
 	for _, file := range all {
 		if file.Reference {
 			references++
-			s.index.SetFileScope(pathToURI(file.LogicalPath), sv.FileScope{
+			scopes[pathToURI(file.LogicalPath)] = sv.FileScope{
 				Macros:         file.Defines,
 				IncludeFactory: newBufferedIncludeResolverFactory(file.IncludeDirs, s.includes, s.openText),
 				Reference:      true,
-			})
+			}
 		}
 	}
+
+	s.index.SetFileScopes(scopes)
+	s.sem.Edited()
 
 	// The design's files share macros, which has to be worked out in order
 	// before they are scanned.

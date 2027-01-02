@@ -8,6 +8,7 @@ import (
 
 	protocol "github.com/tliron/glsp/protocol_3_16"
 
+	"github.com/jfetkotto/sigils/internal/semantic"
 	"github.com/jfetkotto/sigils/internal/sv"
 	"github.com/jfetkotto/sigils/internal/workspace"
 )
@@ -101,5 +102,53 @@ func TestReferenceFileDiagnosticsOnlyWhenOpen(t *testing.T) {
 	openText(t, s, "file:///ref.sv", "42;\nmodule r; endmodule\n")
 	if len(notified) < 2 {
 		t.Fatalf("an open reference file must be published, got %d", len(notified))
+	}
+}
+
+// A timer can pass the indexing check just before a re-read begins. Take
+// its snapshot while the old reference scope is gone but the reference
+// file's old tree remains. Both trees then define the same module.
+func TestReferenceScopeDuringPass(t *testing.T) {
+	for _, kind := range []string{"full", "scoped"} {
+		t.Run(kind, func(t *testing.T) {
+			const design, ref = "file:///a.sv", "file:///b.sv"
+			s := newTestServer()
+			scope := sv.FileScope{Reference: true}
+			s.index.SetFileScope(ref, scope)
+			for _, uri := range []string{design, ref} {
+				s.index.SetFile(uri, "module m; endmodule\n")
+				s.semDirty[uri] = true
+			}
+			if kind == "scoped" {
+				s.semHaveFull, s.semLastFull = true, s.semScopedAfter+1
+			}
+			first := true
+			s.sem = semantic.New(func() semantic.Snapshot {
+				if first {
+					first = false
+					s.beginIndexing()
+					s.index.ClearFileScopes()
+				}
+				return semantic.Snapshot(s.index.Snapshot())
+			})
+			s.sem.SetGeneration(s.index.ASTGeneration)
+			s.refreshSemantic()
+			if first {
+				t.Fatal("pass did not take a snapshot")
+			}
+			if len(s.semDiags) != 0 {
+				t.Errorf("committed diagnostics during the re-read: %+v", s.semDiags)
+			}
+			if kind == "scoped" && (!s.semDirty[design] || !s.semDirty[ref]) {
+				t.Error("lost dirty files during indexing")
+			}
+			s.index.SetFileScope(ref, scope)
+			s.endIndexing()
+			s.refreshSemantic()
+			if len(s.semDiags) != 0 {
+				t.Errorf("kept diagnostics of a partial snapshot: %+v", s.semDiags)
+			}
+			_ = s.Shutdown(nil)
+		})
 	}
 }

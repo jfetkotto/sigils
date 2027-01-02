@@ -529,24 +529,47 @@ type FileScope struct {
 	Reference      bool
 }
 
-// SetFileScope scans uri from now on under scope, until ClearFileScopes.
+// SetFileScope scans uri from now on under scope, until the next scope change.
 func (ix *Index) SetFileScope(uri string, scope FileScope) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
 	if ix.scopes == nil {
 		ix.scopes = map[string]FileScope{}
 	}
+	if ix.scopes[uri].Reference != scope.Reference {
+		ix.astGen++
+	}
 	ix.scopes[uri] = scope
 	ix.settings++
 }
 
-// ClearFileScopes forgets every SetFileScope, before the workspace is
-// discovered again.
-func (ix *Index) ClearFileScopes() {
+// ClearFileScopes forgets the scopes of all files together.
+func (ix *Index) ClearFileScopes() { ix.SetFileScopes(nil) }
+
+// SetFileScopes takes ownership of scopes in one step so Snapshot never
+// sees a reference file as part of the design between two readings.
+func (ix *Index) SetFileScopes(scopes map[string]FileScope) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	ix.scopes = nil
+	if !sameReferences(ix.scopes, scopes) {
+		ix.astGen++
+	}
+	ix.scopes = scopes
 	ix.settings++
+}
+
+func sameReferences(a, b map[string]FileScope) bool {
+	for uri, scope := range a {
+		if scope.Reference && !b[uri].Reference {
+			return false
+		}
+	}
+	for uri, scope := range b {
+		if scope.Reference && !a[uri].Reference {
+			return false
+		}
+	}
+	return true
 }
 
 // IsReference reports whether uri is a reference file (see FileScope).
