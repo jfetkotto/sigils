@@ -446,8 +446,15 @@ func (w *navWalker) typeName(t *ast.Type) {
 		return
 	}
 	p := t.Pos()
-	w.use(p, path[0], w.resolve(path[0], p))
-	if sym := w.scope.LookupQualifiedAt(append(path, t.Name), p).Symbol; sym != nil {
+	member := w.scope.LookupQualifiedAt(append(path, t.Name), p)
+	// Follow the package that supplied the member. Looking up the
+	// qualifier alone can fall back to a typedef below this use.
+	if pkg, ok := w.b.s.comp.Package(member.Via); ok {
+		w.use(p, path[0], pkg)
+	} else {
+		w.use(p, path[0], w.resolve(path[0], p))
+	}
+	if sym := member.Symbol; sym != nil {
 		at := p
 		at.Character += utf16Len(path[0]) + 2
 		w.use(at, t.Name, sym)
