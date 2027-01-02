@@ -32,8 +32,8 @@ func (s *Server) buildIndex(ctx context.Context, discoverer workspace.Discoverer
 	return s.applyDiscovery(ctx, discoverer, s.discover(ctx, discoverer))
 }
 
-// discovery is what discover found: the source files, and whether the
-// workspace's roots could be listed at all. stamps is filled in as the files
+// discovery is what discover found: the source files, and whether at least
+// one root could be read (or there were none). stamps is filled in as the files
 // are read.
 type discovery struct {
 	files  []workspace.SourceFile
@@ -52,6 +52,7 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 		return discovery{stamps: newReadStamps()}
 	}
 
+	ok := len(roots) == 0
 	var all []workspace.SourceFile
 	for _, root := range roots {
 		files, err := discoverer.Files(ctx, root)
@@ -59,14 +60,15 @@ func (s *Server) discover(ctx context.Context, discoverer workspace.Discoverer) 
 			s.log.Warningf("indexing: could not list files under %s: %s", root.Path, err)
 			continue
 		}
+		ok = true
 		all = append(all, files...)
 	}
-	return discovery{files: all, ok: true, stamps: newReadStamps()}
+	return discovery{files: all, ok: ok && ctx.Err() == nil, stamps: newReadStamps()}
 }
 
 // applyDiscovery is the part of buildIndex that changes the index: it sets up
 // the configuration found and scans the files. It returns found's files, or
-// nil if the roots could not be listed, when it changes nothing.
+// nil on discovery failure, when it changes nothing.
 func (s *Server) applyDiscovery(ctx context.Context, discoverer workspace.Discoverer, found discovery) []workspace.SourceFile {
 	if !found.ok {
 		return nil
@@ -328,25 +330,44 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 		defer close(done)
 		var prev map[string]bool
 		retryAfter := s.watchDebounce
+		found := s.discover(ctx, discoverer)
 		for first := true; ; first = false {
-			found := s.discover(ctx, discoverer)
 			if !first {
 				s.beginIndexing()
 			}
 			var files []workspace.SourceFile
 			files, prev = s.applyRebuild(ctx, discoverer, found, prev)
 			s.endIndexing()
+			if ctx.Err() != nil {
+				return
+			}
 
 			var filelists []string
 			r := &reading{known: prev, missed: func() ([]workspace.SourceFile, bool) {
 				return s.changedSinceRead(ctx, discoverer, found, files)
 			}}
-			if fp, ok := discoverer.(workspace.FilelistProvider); ok {
+			r.rediscover = func() bool {
+				found = s.discover(ctx, discoverer)
+				if !found.ok {
+					// A failed listing can also follow an unreadable filelist
+					// becoming readable. Retry the whole discovery from now on.
+					r.retry = r.rediscover
+				}
+				return found.ok
+			}
+			if fp, ok := discoverer.(workspace.FilelistProvider); ok && found.ok {
 				filelists = fp.VisitedFilelists()
 				r.includeDirs = allIncludeDirs(fp.IncludeDirs(), found.files)
 			}
-			if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
-				r.retry, r.retryAfter = fc.FilelistReadable, &retryAfter
+			r.retryAfter = &retryAfter
+			if !found.ok {
+				// There is no previous watch on the first reading.
+				r.missed = nil
+				r.retry = r.rediscover
+			} else if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
+				r.retry = func() bool {
+					return fc.FilelistReadable() && r.rediscover()
+				}
 			} else {
 				retryAfter = s.watchDebounce
 			}
@@ -375,6 +396,12 @@ func (s *Server) rebuildIndex(ctx context.Context, discoverer workspace.Discover
 func (s *Server) applyRebuild(ctx context.Context, discoverer workspace.Discoverer, found discovery, prev map[string]bool) ([]workspace.SourceFile, map[string]bool) {
 	s.syncMu.Lock()
 	defer s.syncMu.Unlock()
+	if !found.ok || ctx.Err() != nil {
+		// A failed listing says nothing about which files have gone.
+		// Release any documents held during the first reading.
+		s.releaseSyntax(nil)
+		return nil, prev
+	}
 	files := s.applyDiscovery(ctx, discoverer, found)
 	// A header scanned for itself may include one that no listed file's scan
 	// reached, as it has other macros then, so this goes on until none is new.

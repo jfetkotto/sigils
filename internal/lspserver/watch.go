@@ -39,7 +39,7 @@ const maxFilelistRetry = time.Minute
 // renaming it over the original, which replaces the inode a per-file
 // watch would be attached to.
 //
-// It returns true if a watched filelist changed on disk -- the caller
+// It returns true when a new listing is ready after a filelist change. The caller
 // should rebuild the index and call watchFiles again, since the file set
 // a changed filelist names may be different now. It returns false if ctx
 // was cancelled or the watcher couldn't be started at all. Events are
@@ -206,10 +206,8 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 			armTimer()
 
 		case <-retryC:
-			readable := r.retry()
 			*r.retryAfter = min(2**r.retryAfter, maxFilelistRetry)
-			if readable {
-				s.log.Infof("a filelist can be read again; rescanning the workspace")
+			if r.retry() {
 				return true
 			}
 			retryC = time.After(*r.retryAfter)
@@ -266,7 +264,13 @@ func (s *Server) watchFiles(ctx context.Context, sourceFiles []workspace.SourceF
 
 		case <-timerC:
 			if rebuildPending {
-				return true
+				if r.rediscover == nil || r.rediscover() {
+					return true
+				}
+				// Keep the old watches and process pending source changes.
+				// Discovery may recover without another filelist edit.
+				rebuildPending = false
+				retryC = time.After(*r.retryAfter)
 			}
 			eventPaths := make([]string, 0, len(pending))
 			changed := make([]string, 0, len(pending))

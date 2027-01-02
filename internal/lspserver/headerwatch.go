@@ -22,9 +22,11 @@ type reading struct {
 	// headers it finds, so that the next reading drops those it does not find
 	// again.
 	known map[string]bool
-	// retry, if set, says a filelist that is there could not be read: it is
-	// asked again and again whether one can be now, *retryAfter apart, which
-	// grows each time.
+	// Keep watching the previous files until rediscover can list their
+	// replacements. A nil callback leaves discovery to the caller.
+	rediscover func() bool
+	// retry, if set, tries discovery again when the timer fires.
+	// The interval grows on each attempt.
 	retry      func() bool
 	retryAfter *time.Duration
 }
