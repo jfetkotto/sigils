@@ -1405,7 +1405,8 @@ func (ix *Index) primaryRefLocked(refs []declRef) declRef {
 //     from the declaration enclosing the click position in the current
 //     file (function -> class -> package, etc.), preferring the
 //     innermost match -- the same shadowing order the SV LRM specifies --
-//     and finally that file's own file scope.
+//     and finally that file's own file scope. A type imported in an
+//     inner scope takes precedence over one in an outer scope (LRM 26.3).
 //  4. If nothing in that chain matches, and uri's content was itself
 //     `include d into some container's body, that container's scope is
 //     searched (see lookupInEnclosingContainersRefsLocked): a declaration
@@ -1460,20 +1461,34 @@ func (ix *Index) resolveAnyRefsLocked(uri string, line, character int, word, qua
 		return refs, true
 	}
 
-	if refs, ok := ix.lookupInScopeRefsLocked(uri, line, character, word); ok {
+	f := ix.fileLocked(uri)
+	inner := f.innermostContaining(line, character)
+	local, later := ix.lookupInScopeRefsLocked(uri, line, character, word, inner)
+	if len(local) != 0 {
+		d := &f.decls[local[0].idx]
+		if d.Parent == inner || !d.declaresType() || len(ix.importsByURI[uri]) == 0 {
+			return local, true
+		}
+	} else if refs, ok := ix.lookupInEnclosingContainersRefsLocked(uri, word); ok {
 		return refs, true
 	}
 
-	if refs, ok := ix.lookupInEnclosingContainersRefsLocked(uri, word); ok {
-		return refs, true
-	}
-
-	if refs, ok := ix.lookupInImportsRefsLocked(uri, line, character, word); ok {
+	refs, laterImports := ix.lookupInImportsRefsLocked(uri, line, character, word, inner, local)
+	if len(refs) != 0 {
 		return refs, true
 	}
 
 	if refs, ok := ix.lookupInIncludesRefsLocked(uri, word); ok {
 		return refs, true
+	}
+
+	// Like svparse's LookupAt, keep a later type as a navigation target
+	// when no visible declaration supplies the name.
+	if len(later) != 0 {
+		return later, true
+	}
+	if len(laterImports) != 0 {
+		return laterImports, true
 	}
 
 	var out []declRef
@@ -1489,72 +1504,56 @@ func (ix *Index) resolveAnyRefsLocked(uri string, line, character int, word, qua
 	return out, true
 }
 
-// importVisibleAtLocked reports whether imp is visible from (line,
-// character) in uri: a file-scope import (Parent == -1) is visible
-// everywhere in the file -- approximating SV's real compilation-unit
-// ($unit) import scoping, since this index has no cross-file compilation-
-// unit model (see Index's doc comment on what "scope-aware" means). A container-scoped import (a header or body import
-// inside a module/interface/program/class/package) is visible within that
-// container and its descendants only -- checked by walking (line,
-// character)'s own container-ancestor chain, the same chain
-// lookupInScopeRefsLocked walks for ordinary shadowing, and testing
-// whether imp.Parent appears on it. Declaration order relative to the use
-// site is not checked, consistent with every other scope lookup in this
-// package treating a scope's members as a set, not a sequence.
-func (ix *Index) importVisibleAtLocked(imp importDecl, ancestors map[int]bool) bool {
-	return imp.Parent == -1 || ancestors[imp.Parent]
-}
-
-// ancestorScopesLocked returns every container index enclosing (line,
-// character) in uri.
-//
-// Computed once per request rather than per import: the container search
-// and the chain walk are the same for every import statement in the file,
-// and redoing both for each one in importVisibleAtLocked would make a
-// UVM-style file with 30 imports do that work 30 times over for one
-// identical answer.
-func (ix *Index) ancestorScopesLocked(uri string, line, character int) map[int]bool {
+// lookupInImportsRefsLocked ranks type imports by distance from the use
+// (LRM 26.3). Stop at an enclosing type declaration, if any. Keep all
+// matching type imports at the nearest scope to preserve ambiguity. Value
+// imports still contribute candidates across all enclosing scopes.
+func (ix *Index) lookupInImportsRefsLocked(uri string, line, character int, word string, inner int, local []declRef) (out, later []declRef) {
 	f := ix.fileLocked(uri)
-	out := make(map[int]bool)
-	for idx := f.innermostContaining(line, character); idx != -1; idx = f.decls[idx].Parent {
-		out[idx] = true
+	// Walk the chain once, even for files with many wildcard imports.
+	distance := make(map[int]int)
+	for idx := inner; ; idx = f.decls[idx].Parent {
+		if len(local) != 0 && idx == f.decls[local[0].idx].Parent {
+			break
+		}
+		distance[idx] = len(distance)
+		if idx == -1 {
+			break
+		}
 	}
-	return out
-}
-
-// lookupInImportsRefsLocked resolves word via every import visible at
-// (uri, line, character) -- see importVisibleAtLocked for which those
-// are, and importMemberRefsLocked for what one of them grants.
-//
-// Failing that, the imports uri picked up from the files it `include s
-// are tried (see includedImportRefsLocked). They rank second because an
-// import written in this file is the more specific statement of intent,
-// and because an included one is only visible file-wide by
-// approximation.
-//
-// Multiple visible imports whose package happens to declare the same word
-// (e.g. two wildcard-imported packages both defining "foo") are
-// deliberately NOT disambiguated -- every match is returned, the same
-// "return every plausible candidate" behavior lookupQualifiedRefsLocked
-// already has when a qualifier name is ambiguous across files. Picking
-// one silently could easily be wrong; this index has no elaborator to
-// confirm which one a real compile would actually bind.
-func (ix *Index) lookupInImportsRefsLocked(uri string, line, character int, word string) ([]declRef, bool) {
-	ancestors := ix.ancestorScopesLocked(uri, line, character)
-	var out []declRef
+	nearest := len(distance)
+	var types []declRef
 	for _, imp := range ix.importsByURI[uri] {
-		if !ix.importVisibleAtLocked(imp, ancestors) {
+		depth, visible := distance[imp.Parent]
+		if !visible {
 			continue
 		}
-		out = appendUniqueRefs(out, ix.importMemberRefsLocked(imp, word)...)
+		for _, ref := range ix.importMemberRefsLocked(imp, word) {
+			if !ix.fileLocked(ref.uri).decls[ref.idx].declaresType() {
+				out = appendUniqueRefs(out, ref)
+			} else if before(line, character, imp.Line, imp.Character) {
+				later = appendUniqueRefs(later, ref)
+			} else if depth <= nearest {
+				if depth < nearest {
+					nearest, types = depth, nil
+				}
+				types = appendUniqueRefs(types, ref)
+			}
+		}
 	}
-	if len(out) == 0 {
-		out = ix.includedImportRefsLocked(uri, word)
+	if len(local) != 0 {
+		if len(types) != 0 {
+			return types, nil
+		}
+		return local, nil
 	}
-	if len(out) == 0 {
-		return nil, false
+	if len(out) != 0 {
+		return appendUniqueRefs(out, types...), later
 	}
-	return out, true
+	if len(types) != 0 {
+		return types, later
+	}
+	return ix.includedImportRefsLocked(uri, word), later
 }
 
 // importMemberRefsLocked resolves word through one import statement: a
@@ -2792,7 +2791,7 @@ func (ix *Index) lookupInEnclosingContainersRefsLocked(uri, word string) ([]decl
 // containerImportRefsLocked resolves word through the imports visible
 // inside the container at (containerURI, containerIdx) -- the container's
 // own body imports plus its file's file-scope ones, the same visibility
-// importVisibleAtLocked computes for a position, minus the position (a
+// lookupInImportsRefsLocked computes for a position, minus the position (a
 // caller here is in a different file entirely, so there's no container-
 // ancestor chain of its own to walk). Kind and member matching mirror
 // lookupInImportsRefsLocked, which does the same job for imports written
@@ -3062,30 +3061,56 @@ func (ix *Index) lookupSelfRefLocked(uri string, line, character int, word strin
 }
 
 // lookupInScopeRefsLocked walks outward from the container enclosing
-// (line, character), innermost first, and then searches uri's own file
-// scope -- the outermost rung, which the walk itself can't reach: -1 is
-// both "file scope" and the loop's terminator, so a file-scope typedef
-// used inside a module in the same file would otherwise never match.
-func (ix *Index) lookupInScopeRefsLocked(uri string, line, character int, name string) ([]declRef, bool) {
+// (line, character), innermost first, through file scope (parent -1).
+// A type is visible only after its declaration (LRM 6.18). Return the
+// nearest later declarations separately so an outer or imported type can
+// win, without losing the fallback for a use before any declaration.
+func (ix *Index) lookupInScopeRefsLocked(uri string, line, character int, name string, inner int) (out, later []declRef) {
 	f := ix.fileLocked(uri)
 	named := f.named(name)
-	idx := f.innermostContaining(line, character)
-	for idx != -1 {
-		var out []declRef
+	for idx := inner; ; idx = f.decls[idx].Parent {
+		out = nil
+		visible := false
 		for _, i := range named {
-			if f.decls[i].Parent == idx {
-				out = append(out, declRef{uri: uri, idx: i})
+			d := &f.decls[i]
+			if d.Parent != idx {
+				continue
+			}
+			out = append(out, declRef{uri: uri, idx: i})
+			if !d.laterType(line, character) {
+				visible = true
 			}
 		}
-		if len(out) > 0 {
-			return out, true
+		// An earlier forward typedef also makes its definition visible.
+		if visible {
+			return out, later
 		}
-		idx = f.decls[idx].Parent
+		if len(later) == 0 {
+			later = out
+		}
+		if idx == -1 {
+			return nil, later
+		}
 	}
-	if out := ix.childRefsLocked(uri, -1, name); len(out) > 0 {
-		return out, true
+}
+
+// laterType follows svparse's LookupAt inside the declaration as well as above its name.
+func (d *Declaration) laterType(line, character int) bool {
+	if !d.declaresType() || d.expanded {
+		return false
 	}
-	return nil, false
+	above := before(line, character, d.Line, d.Character)
+	if td, ok := d.ext.(*typedefExt); ok {
+		if above && (td.memberLine != 0 || td.memberChar != 0) {
+			return before(line, character, td.memberLine, td.memberChar)
+		}
+		return above || before(line, character, td.dimEndLine, td.dimEndChar)
+	}
+	return above
+}
+
+func (d *Declaration) declaresType() bool {
+	return d.Kind == KindTypedef || d.Kind == KindClass || d.Kind == KindParameter && d.Detail == "type"
 }
 
 func posWithin(d *Declaration, line, character int) bool {
