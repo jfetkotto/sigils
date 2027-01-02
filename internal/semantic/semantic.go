@@ -99,11 +99,13 @@ type Service struct {
 	diags    map[string][]diag.Diagnostic // by file, for generation diagsGen
 	diagsGen uint64
 	diagsOK  bool
+	fullCost time.Duration // cost of computing diags, even on a cache hit
 
 	// design is the elaboration for generation designGen, with its problems.
 	design      *elab.Design
 	designDiags []diag.Diagnostic
 	designGen   uint64
+	designCost  time.Duration // elaboration can be shared by scoped and full passes
 
 	// elaborate is elab.Elaborate, held in a field so that a test can make
 	// elaboration slow.
@@ -481,12 +483,20 @@ func (w *locator) Visit(n ast.Node) ast.Visitor {
 // compare it with the index's to tell whether the answer went stale while
 // it was being computed.
 func (s *Service) Diagnostics() (map[string][]diag.Diagnostic, uint64) {
+	byFile, gen, _ := s.DiagnosticsWithCost()
+	return byFile, gen
+}
+
+// DiagnosticsWithCost also reports how long the full checks and elaboration
+// took, so the scheduler can judge the cost of the next edit even when a
+// scoped pass already elaborated the design or the full result was cached.
+func (s *Service) DiagnosticsWithCost() (map[string][]diag.Diagnostic, uint64, time.Duration) {
 	return s.checker.diagnostics(nil)
 }
 
 // Recover under the checker lock so no retry can start before the failure
 // is recorded. Building the view can itself panic, before s.gen is updated.
-func (s *Service) diagnostics(files map[string]bool) (map[string][]diag.Diagnostic, uint64) {
+func (s *Service) diagnostics(files map[string]bool) (map[string][]diag.Diagnostic, uint64, time.Duration) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cfg := s.settingsLocked()
@@ -500,27 +510,28 @@ func (s *Service) diagnostics(files map[string]bool) (map[string][]diag.Diagnost
 	if s.generation != nil {
 		gen = s.generation()
 		if s.givenUp(gen, s.seenCfg) {
-			return nil, 0
+			return nil, 0, 0
 		}
 	}
 	s.fileLocked("")
 	gen = s.gen
 	if files == nil && s.diagsOK {
-		return s.diags, s.diagsGen
+		return s.diags, s.diagsGen, s.fullCost
 	}
 	byFile, ok := s.computeLocked(cfg, files)
 	if !ok {
-		return nil, 0
+		return nil, 0, 0
 	}
 	if files == nil {
 		s.diags, s.diagsGen, s.diagsOK = byFile, gen, true
+		return byFile, gen, s.fullCost
 	}
 	for f := range files {
 		if _, ok := byFile[f]; !ok {
 			byFile[f] = nil
 		}
 	}
-	return byFile, gen
+	return byFile, gen, 0
 }
 
 type settings struct {
@@ -674,7 +685,8 @@ func (s *Service) noteGivenUp(gen, cfg uint64, panicked bool) {
 // alter problems in other files too (a port renamed breaks its instances);
 // those are found by the next Diagnostics.
 func (s *Service) DiagnosticsFor(files map[string]bool) (byFile map[string][]diag.Diagnostic, gen uint64) {
-	return s.checker.diagnostics(files)
+	byFile, gen, _ = s.checker.diagnostics(files)
+	return byFile, gen
 }
 
 // SetPassHook has hook called by each of this service's passes once Edited can
@@ -695,6 +707,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	if s.givenUp(s.gen, s.seenCfg) {
 		return nil, false // see Abandoned
 	}
+	start := time.Now()
 	run, done := s.running(s.gen)
 	defer done()
 	// Record a timeout only when it stopped the pass. A panic after the
@@ -740,12 +753,17 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	if cancelled() {
 		return nil, false
 	}
+	var reused time.Duration
 	if s.design == nil || s.designGen != s.gen {
+		began := time.Now()
 		design, ds := s.elaborate(run, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments, Previous: s.design})
 		if cancelled() {
 			return nil, false // part of a design must not be kept
 		}
 		s.design, s.designDiags, s.designGen = design, ds, s.gen
+		s.designCost = time.Since(began)
+	} else {
+		reused = s.designCost
 	}
 	want(s.designDiags)
 	if cfg.lint != nil {
@@ -761,6 +779,9 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 			continue // the index reports these
 		}
 		byFile[d.Range.File] = append(byFile[d.Range.File], d)
+	}
+	if files == nil {
+		s.fullCost = time.Since(start) + reused
 	}
 	return byFile, true
 }
