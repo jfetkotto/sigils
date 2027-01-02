@@ -338,3 +338,50 @@ func TestSemanticRenameLeavesAnEscapedNameAlone(t *testing.T) {
 		t.Errorf("got %v:\n%s\nwant it unchanged", err, got)
 	}
 }
+
+// A later typedef cannot take a package qualifier away from its member.
+func TestPackageQualifierBeforeLocalTypedef(t *testing.T) {
+	const uri = "file:///m.sv"
+	s := renameServer(t, true, map[string]string{uri: `package p;
+  typedef int a_t;
+endpackage
+module m;
+  p::a_t v;
+  typedef int p;
+  p x;
+endmodule
+module n;
+  class p;
+    typedef bit a_t;
+  endclass
+  p::a_t y;
+endmodule
+`})
+	if got := navDefinitionAt(t, s, uri, 4, 2); fmt.Sprint(got) != "[m.sv:0:8]" {
+		t.Errorf("definition of qualifier = %v, want package p", got)
+	}
+	if got := navDefinitionAt(t, s, uri, 4, 5); fmt.Sprint(got) != "[m.sv:1:14]" {
+		t.Errorf("definition of member = %v, want a_t", got)
+	}
+	if got := navDefinitionAt(t, s, uri, 12, 2); fmt.Sprint(got) != "[m.sv:9:8]" {
+		t.Errorf("definition of earlier class qualifier = %v, want class p", got)
+	}
+	refs, err := s.TextDocumentReferences(nil, &protocol.ReferenceParams{
+		TextDocumentPositionParams: protocol.TextDocumentPositionParams{
+			TextDocument: protocol.TextDocumentIdentifier{URI: uri},
+			Position:     protocol.Position{Line: 0, Character: 8},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs) != 1 || refs[0].Range.Start != (protocol.Position{Line: 4, Character: 2}) {
+		t.Errorf("references to package p = %v, want only the qualifier", refs)
+	}
+	if got := renameLines(t, s, uri, 4, 2); fmt.Sprint(got) != "[m.sv:0 m.sv:4]" {
+		t.Errorf("renaming the qualifier edits %v, want package and qualifier", got)
+	}
+	if got := renameLines(t, s, uri, 5, 14); fmt.Sprint(got) != "[m.sv:5 m.sv:6]" {
+		t.Errorf("renaming the typedef edits %v, want typedef and its use", got)
+	}
+}
