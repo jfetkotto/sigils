@@ -415,3 +415,32 @@ func TestShutdownEndsTheSemanticPasses(t *testing.T) {
 		})
 	})
 }
+
+// A cache hit must not convince the scheduler that a slow workspace is
+// cheap enough for a full pass on every edit.
+func TestCachedFullPassKeepsScopedEdits(t *testing.T) {
+	for _, scoped := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			const uri = "file:///m.sv"
+			h := newSemanticHarness(t)
+			h.s.sem.SetPassHook(func(full bool) {
+				if full {
+					time.Sleep(defaultScopedAfter + time.Millisecond)
+				}
+			})
+			h.s.index.SetFile(uri, inputDriven)
+			if scoped {
+				h.s.refreshScoped(map[string]bool{uri: true}, false)
+			}
+			h.s.refreshFull(scoped)
+			h.s.refreshFull(false) // the same generation, already checked
+			h.set(t, uri, inputDriven+"\n")
+			h.s.mu.Lock()
+			pending := h.s.semFullPending
+			h.s.mu.Unlock()
+			if !pending {
+				t.Fatalf("scoped first %v: the edit ran a full pass after a cached result", scoped)
+			}
+		})
+	}
+}

@@ -295,3 +295,34 @@ func TestPassPanicDuringChange(t *testing.T) {
 		})
 	}
 }
+
+// A scoped pass may pay for elaboration. The full pass must count it
+// exactly once, without counting the scoped checks. All delays are virtual.
+func TestFullPassCostIncludesElaboration(t *testing.T) {
+	const uri = "file:///t.sv"
+	for _, scoped := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			s := serviceFor(t, uri, slowDesign)
+			s.checker.elaborate = func(ctx context.Context, c *sema.Compilation, o elab.Options) (*elab.Design, []diag.Diagnostic) {
+				time.Sleep(250 * time.Millisecond)
+				return elab.Elaborate(ctx, c, o)
+			}
+			s.SetPassHook(func(full bool) {
+				if full {
+					time.Sleep(100 * time.Millisecond)
+				} else {
+					time.Sleep(50 * time.Millisecond)
+				}
+			})
+			if scoped {
+				s.DiagnosticsFor(map[string]bool{uri: true})
+			}
+			for i := range 2 {
+				_, gen, cost := s.DiagnosticsWithCost()
+				if gen != 1 || cost != 350*time.Millisecond {
+					t.Errorf("scoped first %v, call %d: generation %d, cost %v, want 1 and 350ms", scoped, i+1, gen, cost)
+				}
+			}
+		})
+	}
+}

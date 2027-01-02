@@ -71,8 +71,8 @@ type Server struct {
 
 	// The semantic pass has two forms (see refreshSemantic): a full one over
 	// the workspace and a scoped one over the files changed since the last
-	// pass. semDirty holds those files; semLastFull is how long the last full
-	// pass took, and the scoped form is used once that exceeds semScopedAfter;
+	// pass. semDirty holds those files; semLastFull counts the full checks
+	// and elaboration, even if reused. Above semScopedAfter edits are scoped.
 	// semFullTimer brings the full pass back semFullDelay after the last edit
 	// (semFullPending says it is armed), semForceFull makes the next pass full.
 	semDirty       map[string]bool

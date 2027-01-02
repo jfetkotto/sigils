@@ -240,8 +240,7 @@ func (s *Server) refreshSemantic() {
 // edited file quickly rather than be made a full one. After a panic or timeout,
 // the next change to the workspace schedules the pass.
 func (s *Server) refreshFull(followUp bool) {
-	start := time.Now()
-	byFile, gen := s.sem.Diagnostics()
+	byFile, gen, cost := s.sem.DiagnosticsWithCost()
 	if byFile == nil && s.gaveUp() {
 		return
 	}
@@ -264,7 +263,7 @@ func (s *Server) refreshFull(followUp bool) {
 		s.scheduleSemantic()
 		return
 	}
-	s.semLastFull, s.semHaveFull = time.Since(start), true
+	s.semLastFull, s.semHaveFull = cost, true
 	if s.semFullPending && s.semFullTimer != nil {
 		s.semFullTimer.Stop()
 	}
