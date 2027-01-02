@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="img/sigils-social-13-Zenbones-Light-Water.svg" alt="sigils logo" width="640">
+</p>
+
 # sigils
 
 A SystemVerilog language server, built on [`svparse`](https://github.com/jfetkotto/svparse) (lexer, preprocessor, parser, semantic model, elaborator and linter) and [`glsp`](https://github.com/tliron/glsp) (LSP transport).
