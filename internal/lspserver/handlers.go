@@ -233,7 +233,8 @@ func (s *Server) TextDocumentDidChange(_ *glsp.Context, params *protocol.DidChan
 // disk, since the buffer may have held unsaved edits.
 func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidCloseTextDocumentParams) error {
 	uri := params.TextDocument.URI
-	if doc, open := s.docs.Get(document.URI(uri)); open {
+	doc, open := s.docs.Get(document.URI(uri))
+	if open {
 		s.noteClosed(uri, doc.Text)
 	}
 	s.docs.Close(document.URI(uri))
@@ -258,7 +259,13 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 		// removes a file no longer on disk.
 		return nil
 	}
-	s.rescanUnlessCurrent(string(uri), string(data))
+	text := string(data)
+	if open && doc.Text != text {
+		s.publishDiagnostics(s.index.SetFile(uri, text))
+		s.rescanAfterDiscard(uri)
+	} else {
+		s.rescanUnlessCurrent(uri, text)
+	}
 	return nil
 }
 

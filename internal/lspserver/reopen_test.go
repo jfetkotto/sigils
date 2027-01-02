@@ -244,3 +244,36 @@ func TestCloseAfterFilelistChangeRescans(t *testing.T) {
 		t.Error("a rescan under the new filelist asked for no semantic pass")
 	}
 }
+
+// A workspace re-read can scan every includer with an unsaved header.
+// Each file undefines EXTRA so it can only come from its own include.
+func TestCloseUnsavedHeaderRescansAllIncluders(t *testing.T) {
+	const b = "`include \"defs.svh\"\n`ifdef EXTRA\nmodule extra_b; endmodule\n`endif\n`undef EXTRA\n"
+	s, d, prev, uri := filelistServer(t, workspace.Config{}, map[string]string{
+		"top.f":    "+incdir+.\na.sv\nb.sv\nc.sv\n",
+		"defs.svh": "",
+		"wrap.svh": "`include \"defs.svh\"\n",
+		"a.sv":     "`include \"defs.svh\"\n`ifdef EXTRA\nmodule extra_a; endmodule\n`endif\n`undef EXTRA\n",
+		"b.sv":     b,
+		"c.sv":     "`include \"wrap.svh\"\n`ifdef EXTRA\nmodule extra_c; endmodule\n`endif\n`undef EXTRA\n",
+	})
+	openText(t, s, uri("defs.svh"), "`define EXTRA\n")
+	openText(t, s, uri("b.sv"), b+"module buffer_only; endmodule\n")
+	s.rebuildIndex(t.Context(), d, prev)
+	names := []string{"extra_a", "extra_b", "extra_c"}
+	for _, name := range names {
+		if _, ok := s.index.Lookup(name); !ok {
+			t.Fatalf("%s missing with the unsaved header", name)
+		}
+	}
+
+	closeDoc(t, s, uri("defs.svh"))
+	if _, ok := s.index.Lookup("buffer_only"); !ok {
+		t.Error("rescanning b.sv lost its unsaved changes")
+	}
+	for _, name := range names {
+		if _, ok := s.index.Lookup(name); ok {
+			t.Errorf("%s still declared after discarding the header edit", name)
+		}
+	}
+}

@@ -1,6 +1,7 @@
 package lspserver
 
 import (
+	"context"
 	"os"
 	"time"
 
@@ -19,7 +20,7 @@ const defaultIncluderDebounce = 150 * time.Millisecond
 // written (see sv.Index.SetFile), and the include resolver reads the header's
 // open buffer, so they follow the edit. It is one file, the earliest
 // includer, not every dependent: those catch up on save
-// (cascadeReindexDependents).
+// (cascadeReindexDependents) or when the edit is discarded (rescanAfterDiscard).
 func (s *Server) scheduleIncluder(uri string) {
 	includer, ok := s.index.UnitIncluder(uri)
 	if !ok {
@@ -47,6 +48,20 @@ func (s *Server) scheduleIncluder(uri string) {
 			done()
 		}
 	})
+}
+
+// rescanAfterDiscard undoes an unsaved edit in every file that may have
+// read it, even through another header. Leave the unit's first includer
+// until last so its scan supplies the header's diagnostics.
+func (s *Server) rescanAfterDiscard(uri string) {
+	first, _ := s.index.UnitIncluder(uri)
+	deps := s.index.Dependents(uri)
+	forEachParallel(context.Background(), len(deps), func(i int) {
+		if dep := deps[i]; dep != first && dep != uri {
+			s.reindexURI(dep)
+		}
+	})
+	s.rescanIncluder(uri)
 }
 
 // rescanIncluder scans again, at once, the file of the unit that includes
