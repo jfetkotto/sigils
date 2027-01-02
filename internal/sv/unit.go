@@ -1,6 +1,7 @@
 package sv
 
 import (
+	"iter"
 	"maps"
 	"runtime"
 	"slices"
@@ -234,6 +235,19 @@ func (ix *Index) unitIncluderLocked(uri string) *unitFile {
 		}
 	}
 	return includer
+}
+
+// UnitFilesBackward lets a batch restore shared headers in reverse filelist
+// order, so that the earliest includer writes each header last. SetUnit
+// replaces the slice and never changes it after it has been installed.
+func (ix *Index) UnitFilesBackward() iter.Seq2[int, string] {
+	ix.mu.RLock()
+	defer ix.mu.RUnlock()
+	var files []string
+	if ix.unit != nil {
+		files = ix.unit.files
+	}
+	return slices.Backward(files)
 }
 
 // UnitIncluder is the earliest file of the unit that includes uri, a header

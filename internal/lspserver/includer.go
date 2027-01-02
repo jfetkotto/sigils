@@ -54,10 +54,10 @@ func (s *Server) scheduleIncluder(uri string) {
 // uri, dropping any rescan scheduleIncluder had waiting for it: after a
 // header is opened or closed, when what the includer reads of it changes
 // once rather than with each keystroke.
-func (s *Server) rescanIncluder(uri string) {
+func (s *Server) rescanIncluder(uri string) []string {
 	includer, ok := s.index.UnitIncluder(uri)
 	if !ok {
-		return
+		return nil
 	}
 	s.mu.Lock()
 	if t := s.includerTimers[includer]; t != nil {
@@ -65,42 +65,44 @@ func (s *Server) rescanIncluder(uri string) {
 		delete(s.includerTimers, includer)
 	}
 	s.mu.Unlock()
-	s.rescanFile(includer, uri)
+	return s.rescanFile(includer, uri)
 }
 
 // The immediate scan and the edit timer cannot rely on syncMu. A watcher
 // batch or an edit may have won the race since we read the file. Let the
 // worker check the current includers again in that case.
-func (s *Server) rescanFile(uri, header string) {
+func (s *Server) rescanFile(uri, header string) []string {
 	gen := s.index.ASTGeneration()
 	if first, ok := s.index.UnitIncluder(header); !ok || first != uri {
-		return
+		return nil
 	}
-	if _, ok := s.scanDependent(context.Background(), uri, true, &gen); !ok {
+	touched, ok := s.scanDependent(context.Background(), uri, true, &gen)
+	if !ok {
 		s.queueDiscard(header)
 	}
+	return touched
 }
 
-// scanDependent reports whether it wrote a scan and whether the inputs
+// scanDependent reports which files it wrote and whether the inputs
 // stayed current. The worker holds syncMu and can ignore unrelated writes
 // to the index, but an editor may still change or reopen any input.
-func (s *Server) scanDependent(ctx context.Context, uri string, force bool, gen *uint64) (written, current bool) {
+func (s *Server) scanDependent(ctx context.Context, uri string, force bool, gen *uint64) (touched []string, current bool) {
 	rev := s.docs.Revision()
 	text, open := s.currentText(uri)
 	if !open {
 		path, err := uriToPath(uri)
 		if err != nil {
-			return false, true
+			return nil, true
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
 			s.log.Warningf("could not reread %s: %s", path, err)
-			return false, true
+			return nil, true
 		}
 		text = string(data)
 	}
 	if !force && s.index.ScanIsCurrent(uri, text) {
-		return false, s.docs.Revision() == rev
+		return nil, s.docs.Revision() == rev
 	}
 	touched, ok := s.index.SetFileIf(uri, text, func(now uint64) bool {
 		return ctx.Err() == nil && (gen == nil || now == *gen) && s.docs.Revision() == rev
@@ -108,7 +110,7 @@ func (s *Server) scanDependent(ctx context.Context, uri string, force bool, gen 
 	if ok {
 		s.publishDiagnostics(touched)
 	}
-	return ok, ok
+	return touched, ok
 }
 
 // openText is the text of the open editor buffer for the file at path, for

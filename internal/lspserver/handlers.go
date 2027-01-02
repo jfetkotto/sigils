@@ -263,9 +263,10 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 	}
 	text := string(data)
 	if open && doc.Text != text {
-		s.publishDiagnostics(s.index.SetFile(uri, text))
-		s.rescanIncluder(uri)
-		s.queueDiscard(uri)
+		touched := s.index.SetFile(uri, text)
+		s.publishDiagnostics(touched)
+		touched = append(touched, s.rescanIncluder(uri)...)
+		s.queueDiscard(uri, touched...)
 	} else {
 		s.rescanUnlessCurrent(uri, text)
 	}

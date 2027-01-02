@@ -12,6 +12,7 @@ import (
 // coalesce repeated discards while the worker waits for the workspace.
 type discardWorker struct {
 	pending map[string]bool // header URIs, guarded by Server.mu
+	restore map[string]bool // other headers written by a scan, also guarded by mu
 	cancel  context.CancelFunc
 	done    chan struct{}
 }
@@ -25,7 +26,7 @@ func (s *Server) cancelDiscardsLocked() {
 
 // Queue the header even if it has no dependents yet. A workspace reading
 // may still be scanning one with the text that has just been discarded.
-func (s *Server) queueDiscard(header string) {
+func (s *Server) queueDiscard(header string, touched ...string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.shutdownReceived {
@@ -33,10 +34,18 @@ func (s *Server) queueDiscard(header string) {
 	}
 	if s.discards == nil {
 		ctx, cancel := context.WithCancel(context.Background())
-		s.discards = &discardWorker{pending: make(map[string]bool), cancel: cancel, done: make(chan struct{})}
+		s.discards = &discardWorker{
+			pending: make(map[string]bool), restore: make(map[string]bool),
+			cancel: cancel, done: make(chan struct{}),
+		}
 		go s.runDiscards(ctx, s.discards)
 	}
 	s.discards.pending[header] = true
+	for _, h := range touched {
+		if h != header {
+			s.discards.restore[h] = true
+		}
+	}
 }
 
 func (s *Server) runDiscards(ctx context.Context, w *discardWorker) {
@@ -46,12 +55,13 @@ func (s *Server) runDiscards(ctx context.Context, w *discardWorker) {
 	for {
 		s.syncMu.Lock()
 		s.mu.Lock()
-		headers := w.pending
+		headers, restore := w.pending, w.restore
+		w.restore = make(map[string]bool)
 		w.pending = make(map[string]bool)
 		s.mu.Unlock()
 		if ctx.Err() == nil {
 			s.beginIndexing()
-			retry = s.reconcileDiscards(ctx, headers, retry)
+			retry = s.reconcileDiscards(ctx, headers, restore, retry)
 			s.endIndexing()
 		}
 		s.syncMu.Unlock()
@@ -63,6 +73,7 @@ func (s *Server) runDiscards(ctx context.Context, w *discardWorker) {
 		}
 		if retry {
 			maps.Copy(w.pending, headers)
+			maps.Copy(w.restore, restore)
 		}
 		if len(w.pending) == 0 {
 			s.discards = nil
@@ -81,14 +92,13 @@ func (s *Server) runDiscards(ctx context.Context, w *discardWorker) {
 	}
 }
 
-// Dependents already includes nested includes. Scan each file at most
-// once per batch, leaving the first includers until last so their scans
-// supply the diagnostics for headers shared with other files.
-func (s *Server) reconcileDiscards(ctx context.Context, headers map[string]bool, retryFirst bool) bool {
+// Dependents includes nested includes. Run the expensive secondary scans
+// in parallel, then restore the first includers of every affected header.
+func (s *Server) reconcileDiscards(ctx context.Context, headers, restore map[string]bool, retryFirst bool) bool {
 	first, deps := map[string]bool{}, map[string]bool{}
 	for h := range headers {
-		if f, ok := s.index.UnitIncluder(h); ok && f != h {
-			first[f] = true
+		if f, ok := s.index.UnitIncluder(h); ok {
+			first[f] = retryFirst
 		}
 		for _, dep := range s.index.Dependents(h) {
 			if dep != h {
@@ -99,22 +109,48 @@ func (s *Server) reconcileDiscards(ctx context.Context, headers map[string]bool,
 	for f := range first {
 		delete(deps, f)
 	}
-	var wrote, retry atomic.Bool
-	scan := func(files map[string]bool, force bool) {
-		uris := slices.Collect(maps.Keys(files))
-		forEachParallel(ctx, len(uris), func(i int) {
-			written, ok := s.scanDependent(ctx, uris[i], force, nil)
-			if !ok {
-				retry.Store(true)
-			}
-			if written {
-				wrote.Store(true)
-			}
-		})
+	var retry atomic.Bool
+	uris := slices.Collect(maps.Keys(deps))
+	touched := make([][]string, len(uris))
+	forEachParallel(ctx, len(uris), func(i int) {
+		files, ok := s.scanDependent(ctx, uris[i], false, nil)
+		if !ok {
+			retry.Store(true)
+		}
+		touched[i] = files
+	})
+	for _, files := range touched {
+		for _, h := range files {
+			restore[h] = true
+		}
 	}
-	scan(deps, false)
-	// A previous batch may have written shared entries but lost the
-	// race to restore the first includer before an edit.
-	scan(first, retryFirst || wrote.Load())
+	for h := range restore {
+		if f, ok := s.index.UnitIncluder(h); ok {
+			first[f] = true
+		}
+	}
+	// A first includer can itself write another shared header. Its owner
+	// comes earlier in the unit, so a single backwards pass suffices. Keep
+	// the header names for a retry in case an edit interrupts restoration.
+	for _, f := range s.index.UnitFilesBackward() {
+		if len(first) == 0 || ctx.Err() != nil {
+			break
+		}
+		force, needed := first[f]
+		if !needed {
+			continue
+		}
+		delete(first, f)
+		files, ok := s.scanDependent(ctx, f, force, nil)
+		if !ok {
+			retry.Store(true)
+		}
+		for _, h := range files {
+			if owner, ok := s.index.UnitIncluder(h); ok && owner != f {
+				first[owner] = true
+				restore[h] = true
+			}
+		}
+	}
 	return retry.Load()
 }

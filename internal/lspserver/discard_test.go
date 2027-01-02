@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -313,4 +314,50 @@ func TestDiscardDuringIncluderTimer(t *testing.T) {
 		t.Error("timer restored the discarded edit")
 	}
 	waitDiscards(t, s)
+}
+
+// Discarding k rescans b, which also writes h under a different set of
+// macros from h's first includer z. Even when k's own first includer c
+// is restored, the editor must keep seeing h as z reads it.
+func TestDiscardRestoresOtherSharedHeader(t *testing.T) {
+	const header = "`ifdef B_SIDE\npackage from_b; endpackage\n`else\npackage from_a; endpackage\n`endif\n"
+	for _, tc := range []struct {
+		name, files string
+		both        bool
+	}{
+		{"secondary", "z.sv\nc.sv\nb.sv\n", false},
+		{"immediate", "z.sv\nb.sv\n", false},
+		{"coalesced", "z.sv\nb.sv\nc.sv\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d, prev, uri := filelistServer(t, workspace.Config{}, map[string]string{
+				"top.f": tc.files,
+				"z.sv":  "`include \"h.svh\"\nmodule z; endmodule\n",
+				"b.sv":  "`include \"k.svh\"\n`define B_SIDE\n`include \"h.svh\"\n`undef B_SIDE\nmodule b; endmodule\n",
+				"c.sv":  "`include \"k.svh\"\nmodule c; endmodule\n",
+				"h.svh": header,
+				"k.svh": "package k; endpackage\n",
+			})
+			openText(t, s, uri("k.svh"), "// k")
+			s.rebuildIndex(t.Context(), d, prev)
+			text := header
+			if tc.both {
+				text += "// h"
+			}
+			openText(t, s, uri("h.svh"), text)
+			if got := declared(s, uri("h.svh")); !slices.Equal(got, []string{"from_a"}) {
+				t.Fatalf("before discard got %v", got)
+			}
+			s.syncMu.Lock()
+			if tc.both {
+				closeDoc(t, s, uri("h.svh"))
+			}
+			closeDoc(t, s, uri("k.svh"))
+			s.syncMu.Unlock()
+			waitDiscards(t, s)
+			if got := declared(s, uri("h.svh")); !slices.Equal(got, []string{"from_a"}) {
+				t.Fatalf("after discard got %v", got)
+			}
+		})
+	}
 }
