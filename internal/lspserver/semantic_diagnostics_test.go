@@ -444,3 +444,41 @@ func TestCachedFullPassKeepsScopedEdits(t *testing.T) {
 		})
 	}
 }
+
+// Typing as the delayed full pass starts should still answer the edited
+// file first. The dependent's error can wait until typing stops.
+func TestEditCancelsDelayedFullPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const leaf, user = "file:///leaf.sv", "file:///user.sv"
+		h := newSemanticHarness(t)
+		h.s.semScopedAfter = -1 // even a full pass taking no virtual time is slow
+		openText(t, h.s, leaf, "module leaf(input a); endmodule\n")
+		h.set(t, user, "module user; logic x; leaf l(.a(x)); endmodule\n")
+
+		entered, release := make(chan struct{}), make(chan struct{})
+		h.s.sem.SetPassHook(func(full bool) {
+			if full {
+				close(entered)
+				<-release
+			}
+		})
+		changeWhole(t, h.s, leaf, 2, "module leaf(input a); endmodule\n\n")
+		h.wait(t) // scoped
+		<-entered
+		h.s.sem.SetPassHook(nil)
+		changeWhole(t, h.s, leaf, 3, "module leaf(input b); initial b = 1'b0; endmodule\n")
+		close(release)
+		h.wait(t) // cancelled full pass
+		h.wait(t) // edit
+		if got := diagnosticCodes(h.diagnostics(leaf)); !slices.Equal(got, []string{"assign-to-input"}) {
+			t.Fatalf("edited file got %v", got)
+		}
+		if got := diagnosticCodes(h.diagnostics(user)); len(got) != 0 {
+			t.Fatalf("edit ran a full pass, dependent got %v", got)
+		}
+		h.wait(t) // delayed full pass
+		if got := diagnosticCodes(h.diagnostics(user)); !slices.Equal(got, []string{"unknown-port"}) {
+			t.Fatalf("dependent got %v after typing stopped", got)
+		}
+	})
+}

@@ -235,10 +235,10 @@ func (s *Server) refreshSemantic() {
 
 // refreshFull runs the full pass and publishes every file whose list changed.
 // followUp is set for the full pass that follows the open documents' pass at
-// once. Cancelled by an edit, that one only arms the full pass, as a scoped
-// pass does: the edit has scheduled its own pass, which should answer for the
-// edited file quickly rather than be made a full one. After a panic or timeout,
-// the next change to the workspace schedules the pass.
+// once. An edit that interrupts that pass or a slow workspace's delayed full
+// pass has scheduled its own check. Leave it free to answer the edited file
+// first and bring the full pass back once typing stops. After a panic or
+// timeout, the next change to the workspace schedules the pass.
 func (s *Server) refreshFull(followUp bool) {
 	byFile, gen, cost := s.sem.DiagnosticsWithCost()
 	if byFile == nil && s.gaveUp() {
@@ -253,7 +253,7 @@ func (s *Server) refreshFull(followUp bool) {
 	// before the checker took its snapshot. Check again at commit time.
 	s.mu.Lock()
 	if byFile == nil || s.indexing > 0 || gen != s.index.ASTGeneration() {
-		if followUp {
+		if followUp || (s.indexing == 0 && s.semHaveFull && s.semLastFull > s.semScopedAfter) {
 			s.mu.Unlock()
 			s.armFullPass()
 			return
