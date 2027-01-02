@@ -330,7 +330,23 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 		defer close(done)
 		var prev map[string]bool
 		retryAfter := s.watchDebounce
-		found := s.discover(ctx, discoverer)
+		var found discovery
+		discover := func() bool {
+			found = s.discover(ctx, discoverer)
+			return found.ok
+		}
+		if !discover() {
+			// Until the first listing succeeds we have no configuration.
+			// Keep both holds so even unlisted buffers opened during a
+			// retry are scanned again with the workspace's settings.
+			r := &reading{retry: discover, retryAfter: &retryAfter}
+			if ctx.Err() != nil || !s.watchFiles(ctx, nil, nil, r) {
+				s.releaseSyntax(nil)
+				s.endIndexing()
+				return
+			}
+			retryAfter = s.watchDebounce
+		}
 		for first := true; ; first = false {
 			if !first {
 				s.beginIndexing()
@@ -347,24 +363,19 @@ func (s *Server) indexAndWatch(ctx context.Context, discoverer workspace.Discove
 				return s.changedSinceRead(ctx, discoverer, found, files)
 			}}
 			r.rediscover = func() bool {
-				found = s.discover(ctx, discoverer)
-				if !found.ok {
+				if !discover() {
 					// A failed listing can also follow an unreadable filelist
 					// becoming readable. Retry the whole discovery from now on.
-					r.retry = r.rediscover
+					r.retry = discover
 				}
 				return found.ok
 			}
-			if fp, ok := discoverer.(workspace.FilelistProvider); ok && found.ok {
+			if fp, ok := discoverer.(workspace.FilelistProvider); ok {
 				filelists = fp.VisitedFilelists()
 				r.includeDirs = allIncludeDirs(fp.IncludeDirs(), found.files)
 			}
 			r.retryAfter = &retryAfter
-			if !found.ok {
-				// There is no previous watch on the first reading.
-				r.missed = nil
-				r.retry = r.rediscover
-			} else if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
+			if fc, ok := discoverer.(workspace.FilelistChecker); ok && fc.FilelistsUnreadable() {
 				r.retry = func() bool {
 					return fc.FilelistReadable() && r.rediscover()
 				}

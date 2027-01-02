@@ -106,7 +106,7 @@ func TestFailedDiscoveryKeepsWatchingAndRetries(t *testing.T) {
 	waitForModule(t, s, "changed", false)
 }
 
-func TestFailedInitialDiscoveryReleasesDiagnosticsAndRetries(t *testing.T) {
+func TestFailedInitialDiscoveryHoldsDiagnosticsUntilRecovery(t *testing.T) {
 	s := newTestServer()
 	s.watchDebounce = 10 * time.Millisecond
 	armed := make(chan struct{}, 2)
@@ -115,12 +115,42 @@ func TestFailedInitialDiscoveryReleasesDiagnosticsAndRetries(t *testing.T) {
 	writeFileT(t, path, "module leaf; endmodule\n")
 	d := &failingDiscoverer{}
 	d.files = []workspace.SourceFile{{LogicalPath: path, ResolvedPath: evalSymT(t, path)}}
+	d.pendingDefines = map[string]string{"READY": "1"}
 	d.failFiles.Store(true)
 	startReading(t, s, d)
 	waitArmed(t, armed)
-	if s.indexingCount() != 0 || s.holdSyntaxOf(pathToURI(path)) {
-		t.Fatal("diagnostics still held after failed initial discovery")
+	// No filelist names this buffer, so only the first reading's syntax
+	// hold remembers to rescan it once the defines are available.
+	uri := pathToURI(filepath.Join(t.TempDir(), "loose.sv"))
+	openText(t, s, uri, "`ifdef READY\nmodule ready; endmodule\n`else\nmodule stale; endmodule\n`endif\n")
+	if s.indexingCount() != 1 || !s.holdSyntaxOf(uri) {
+		t.Error("diagnostics released before initial discovery succeeded")
 	}
 	d.failFiles.Store(false)
-	waitForModule(t, s, "leaf", true)
+	waitArmed(t, armed)
+	if _, ok := s.index.Lookup("ready"); !ok {
+		t.Errorf("after recovery, loose.sv declares %v", declared(s, uri))
+	}
+	if _, ok := s.index.Lookup("leaf"); !ok {
+		t.Error("listed file missing after recovery")
+	}
+	if s.indexingCount() != 0 || s.holdSyntaxOf(uri) {
+		t.Error("diagnostics still held after recovery")
+	}
+}
+
+func TestFailedInitialDiscoveryReleasesHoldsOnCancellation(t *testing.T) {
+	s := newTestServer()
+	armed := make(chan struct{}, 1)
+	s.watchArmed = func() { armed <- struct{}{} }
+	d := &failingDiscoverer{failRoots: true}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := s.indexAndWatch(ctx, d)
+	waitArmed(t, armed)
+	cancel()
+	<-done
+	if s.indexingCount() != 0 || s.holdSyntaxOf("file:///loose.sv") {
+		t.Error("diagnostics still held after cancellation")
+	}
 }
