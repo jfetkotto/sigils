@@ -234,3 +234,64 @@ func TestPassGivenUpRunsAgainAfterAChange(t *testing.T) {
 		})
 	}
 }
+
+// Building the view can panic before the checker has adopted its generation.
+func TestPanicPreparingView(t *testing.T) {
+	var gen uint64 = 1
+	attempts := 0
+	s := New(func() Snapshot {
+		attempts++
+		if gen == 1 {
+			panic("broken snapshot")
+		}
+		return Snapshot{Generation: gen}
+	})
+	s.SetGeneration(func() uint64 { return gen })
+	s.Diagnostics()
+	s.DiagnosticsFor(map[string]bool{"f": true})
+	if !s.Abandoned(gen) || attempts != 1 {
+		t.Fatalf("abandoned %v after %d attempts", s.Abandoned(gen), attempts)
+	}
+	gen++
+	if ds, got := s.Diagnostics(); ds == nil || got != gen {
+		t.Fatal("no recovery after edit")
+	}
+}
+
+// A panic must be attributed to the inputs the checker saw. Recording
+// whichever settings or generation happen to be current would block recovery.
+func TestPassPanicDuringChange(t *testing.T) {
+	for _, change := range []string{"edit", "settings", "limits"} {
+		t.Run(change, func(t *testing.T) {
+			gen := uint64(1)
+			s := New(func() Snapshot { return Snapshot{Generation: gen} })
+			s.SetGeneration(func() uint64 { return gen })
+			attempts := 0
+			s.SetPassHook(func(bool) {
+				attempts++
+				if attempts > 1 {
+					panic("new inputs")
+				}
+				switch change {
+				case "edit":
+					gen++
+					s.Edited()
+				case "settings":
+					s.SetCheckAssignments(true)
+				case "limits":
+					s.SetPassLimits(PassLimits{})
+				}
+				panic("stale pass")
+			})
+			s.Diagnostics()
+			if s.Abandoned(gen) {
+				t.Error("the new inputs were abandoned")
+			}
+			s.Diagnostics()
+			s.Diagnostics()
+			if attempts != 2 || !s.Abandoned(gen) {
+				t.Errorf("want one attempt on each input, got %d attempts", attempts)
+			}
+		})
+	}
+}

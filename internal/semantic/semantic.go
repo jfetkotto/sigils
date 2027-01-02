@@ -72,7 +72,7 @@ type Service struct {
 	cfgMu sync.Mutex
 	// lint, if set, makes Diagnostics include the lint findings, and
 	// checkAssignments makes elaboration type-check assignments. cfgGen counts
-	// their changes.
+	// their changes and changes to the pass limits.
 	lint             *lint.Config
 	checkAssignments bool
 	cfgGen           uint64
@@ -83,17 +83,14 @@ type Service struct {
 	// passHook is for tests (see SetPassHook); guarded by cfgMu.
 	passHook func(full bool)
 
-	// runMu guards the pass now running, so Edited can cancel it, and the
-	// record of the last pass given up for running past limits.Abandon:
-	// gaveUp says there is one, for generation gaveUpGen under settings
-	// gaveUpCfg. No pass runs again over the same workspace and settings.
+	// abandoned prevents another attempt on the same inputs. Guarded by cfgMu.
+	abandoned *Abandonment
+
+	// runMu guards the pass now running, so Edited can cancel it.
 	// stopped says none is wanted any more (see Stop).
 	runMu      sync.Mutex
 	cancelRun  context.CancelFunc
 	runningGen uint64
-	gaveUp     bool
-	gaveUpGen  uint64
-	gaveUpCfg  uint64
 	stopped    bool
 
 	nav    *navIndex // see navigate.go
@@ -484,23 +481,46 @@ func (w *locator) Visit(n ast.Node) ast.Visitor {
 // compare it with the index's to tell whether the answer went stale while
 // it was being computed.
 func (s *Service) Diagnostics() (map[string][]diag.Diagnostic, uint64) {
-	return s.checker.diagnostics()
+	return s.checker.diagnostics(nil)
 }
 
-func (s *Service) diagnostics() (map[string][]diag.Diagnostic, uint64) {
-	defer func() { _ = recover() }() // diagnostics must never take the server down
+// Recover under the checker lock so no retry can start before the failure
+// is recorded. Building the view can itself panic, before s.gen is updated.
+func (s *Service) diagnostics(files map[string]bool) (map[string][]diag.Diagnostic, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.fileLocked("") // rebuild if the workspace changed
 	cfg := s.settingsLocked()
-	if !s.diagsOK {
-		diags, ok := s.computeLocked(cfg, nil)
-		if !ok {
+	gen := s.gen
+	defer func() {
+		if recover() != nil {
+			s.design, s.designDiags, s.diags, s.diagsOK = nil, nil, nil, false
+			s.noteGivenUp(gen, s.seenCfg, true)
+		}
+	}()
+	if s.generation != nil {
+		gen = s.generation()
+		if s.givenUp(gen, s.seenCfg) {
 			return nil, 0
 		}
-		s.diags, s.diagsGen, s.diagsOK = diags, s.gen, true
 	}
-	return s.diags, s.diagsGen
+	s.fileLocked("")
+	gen = s.gen
+	if files == nil && s.diagsOK {
+		return s.diags, s.diagsGen
+	}
+	byFile, ok := s.computeLocked(cfg, files)
+	if !ok {
+		return nil, 0
+	}
+	if files == nil {
+		s.diags, s.diagsGen, s.diagsOK = byFile, gen, true
+	}
+	for f := range files {
+		if _, ok := byFile[f]; !ok {
+			byFile[f] = nil
+		}
+	}
+	return byFile, gen
 }
 
 type settings struct {
@@ -564,27 +584,35 @@ func (s *Service) SetPassLimits(l PassLimits) {
 	s = s.checker
 	s.cfgMu.Lock()
 	s.limits = l
+	s.cfgGen++
 	s.cfgMu.Unlock()
-	s.runMu.Lock()
-	s.gaveUp = false
-	s.runMu.Unlock()
 }
 
 // errTooLong is the cause of a pass's context when it ran past the limit.
 var errTooLong = errors.New("the pass ran past its time limit")
 
-// Abandoned reports whether a pass over generation gen was given up for
-// running past the limit, under the settings now in force. Until either
-// changes, every pass over it returns at once with nothing, and a caller
-// should not schedule another.
-func (s *Service) Abandoned(gen uint64) bool {
+// Abandonment identifies a failed pass so the server can report it once,
+// even if several timers observe the same failure.
+type Abandonment struct {
+	gen, cfg uint64
+	panicked bool
+}
+
+// Panicked distinguishes an internal error from exceeding the time limit.
+func (a *Abandonment) Panicked() bool { return a.panicked }
+
+// Abandoned reports whether another attempt would repeat a failure.
+func (s *Service) Abandoned(gen uint64) bool { return s.Abandonment(gen) != nil }
+
+// Abandonment returns the failure for gen under the current settings, if any.
+func (s *Service) Abandonment(gen uint64) *Abandonment {
 	s = s.checker
 	s.cfgMu.Lock()
-	cfg := s.cfgGen
-	s.cfgMu.Unlock()
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-	return s.gaveUp && s.gaveUpGen == gen && s.gaveUpCfg == cfg
+	defer s.cfgMu.Unlock()
+	if a := s.abandoned; a != nil && a.gen == gen && a.cfg == s.cfgGen {
+		return a
+	}
+	return nil
 }
 
 // running is a context for a pass over generation gen, cancelled by Edited and
@@ -623,22 +651,18 @@ func (s *Service) running(gen uint64) (context.Context, func()) {
 	}
 }
 
-// givenUp reports whether a pass over generation gen under settings cfg was
-// given up.
+// givenUp uses the settings captured by the checker before the pass.
 func (s *Service) givenUp(gen, cfg uint64) bool {
-	s.runMu.Lock()
-	defer s.runMu.Unlock()
-	return s.gaveUp && s.gaveUpGen == gen && s.gaveUpCfg == cfg
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	a := s.abandoned
+	return a != nil && a.gen == gen && a.cfg == cfg
 }
 
-// noteGivenUp records that the pass over generation gen under settings cfg
-// was given up, if run ended at the limit.
-func (s *Service) noteGivenUp(run context.Context, gen, cfg uint64) {
-	if errors.Is(context.Cause(run), errTooLong) {
-		s.runMu.Lock()
-		s.gaveUp, s.gaveUpGen, s.gaveUpCfg = true, gen, cfg
-		s.runMu.Unlock()
-	}
+func (s *Service) noteGivenUp(gen, cfg uint64, panicked bool) {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	s.abandoned = &Abandonment{gen: gen, cfg: cfg, panicked: panicked}
 }
 
 // DiagnosticsFor is Diagnostics limited to the files in files: the problems in
@@ -650,28 +674,7 @@ func (s *Service) noteGivenUp(run context.Context, gen, cfg uint64) {
 // alter problems in other files too (a port renamed breaks its instances);
 // those are found by the next Diagnostics.
 func (s *Service) DiagnosticsFor(files map[string]bool) (byFile map[string][]diag.Diagnostic, gen uint64) {
-	return s.checker.diagnosticsFor(files)
-}
-
-func (s *Service) diagnosticsFor(files map[string]bool) (byFile map[string][]diag.Diagnostic, gen uint64) {
-	defer func() {
-		if recover() != nil {
-			byFile, gen = nil, 0
-		}
-	}()
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.fileLocked("")
-	byFile, ok := s.computeLocked(s.settingsLocked(), files)
-	if !ok {
-		return nil, 0
-	}
-	for f := range files {
-		if _, ok := byFile[f]; !ok {
-			byFile[f] = nil
-		}
-	}
-	return byFile, s.gen
+	return s.checker.diagnostics(files)
 }
 
 // SetPassHook has hook called by each of this service's passes once Edited can
@@ -693,12 +696,18 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 		return nil, false // see Abandoned
 	}
 	run, done := s.running(s.gen)
-	defer func() {
-		if !ok { // a pass that finished is kept, however late
-			s.noteGivenUp(run, s.gen, s.seenCfg)
+	defer done()
+	// Record a timeout only when it stopped the pass. A panic after the
+	// deadline must still be reported as a panic, exactly once.
+	cancelled := func() bool {
+		if run.Err() == nil {
+			return false
 		}
-		done()
-	}()
+		if errors.Is(context.Cause(run), errTooLong) {
+			s.noteGivenUp(s.gen, s.seenCfg, false)
+		}
+		return true
+	}
 	s.cfgMu.Lock()
 	hook := s.passHook
 	s.cfgMu.Unlock()
@@ -716,7 +725,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	want(s.comp.Diagnostics())
 	want(s.model.Diagnostics())
 	set.AddAll(s.model.CheckStatementsIn(files))
-	if run.Err() != nil {
+	if cancelled() {
 		return nil, false
 	}
 	set.AddAll(s.model.CheckNamesIn(files))
@@ -728,12 +737,12 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	// PassLimits), ends it early, and then the pass keeps nothing. svparse's
 	// own limits (instances, depth, generate iterations) bound a runaway
 	// design, and say so in a diagnostic.
-	if run.Err() != nil {
+	if cancelled() {
 		return nil, false
 	}
 	if s.design == nil || s.designGen != s.gen {
 		design, ds := s.elaborate(run, s.comp, elab.Options{CheckAssignments: cfg.checkAssignments, Previous: s.design})
-		if run.Err() != nil {
+		if cancelled() {
 			return nil, false // part of a design must not be kept
 		}
 		s.design, s.designDiags, s.designGen = design, ds, s.gen
@@ -742,7 +751,7 @@ func (s *Service) computeLocked(cfg settings, files map[string]bool) (_ map[stri
 	if cfg.lint != nil {
 		set.AddAll(lint.Run(run, lint.Input{Comp: s.comp, Design: s.design, Comments: s.directives, Files: files}, *cfg.lint))
 	}
-	if run.Err() != nil {
+	if cancelled() {
 		return nil, false
 	}
 	byFile := map[string][]diag.Diagnostic{}

@@ -83,12 +83,9 @@ type Server struct {
 	semFullTimer   *time.Timer
 	semFullDelay   time.Duration
 	semScopedAfter time.Duration
-	// semGaveUpGen is the generation whose pass was last given up for running
-	// past the time limit and logged (see gaveUp), and semGaveUpLogged says
-	// that has happened; semGaveUpShown says a give-up has been shown to the
-	// user in this session (since Initialize). All guarded by mu.
-	semGaveUpGen    uint64
-	semGaveUpLogged bool
+	// Several timers may observe one failure. Log it once, and only show
+	// the first timeout of the session in a pop-up.
+	semGaveUpLogged *semantic.Abandonment
 	semGaveUpShown  bool
 	// semLimit is the time limit of a pass, and semLimitSource says where it
 	// came from, for the message that a pass was given up; guarded by mu.
