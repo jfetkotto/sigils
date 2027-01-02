@@ -583,7 +583,7 @@ func (ix *Index) IsReference(uri string) bool {
 // replaces one with them.
 func (ix *Index) SetFile(uri string, text string) (touchedURIs []string) {
 	for {
-		if touched, ok := ix.setFileOnce(uri, text); ok {
+		if touched, ok := ix.SetFileIf(uri, text, nil); ok {
 			return touched
 		}
 	}
@@ -599,9 +599,11 @@ func (ix *Index) SetAfterScanHook(hook func(uri string)) {
 	ix.afterScan = hook
 }
 
-// setFileOnce is one attempt of SetFile. It reports false, having written
-// nothing, if the settings changed while it scanned.
-func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, written bool) {
+// SetFileIf lets a background scan discard stale inputs before committing.
+// It reports false without writing if settings changed or current rejects
+// the scan. The optional callback receives the AST generation under the
+// index lock and must not call back into the index.
+func (ix *Index) SetFileIf(uri, text string, current func(uint64) bool) (touchedURIs []string, written bool) {
 	ix.mu.RLock()
 	factory := ix.resolverFactory
 	macros := ix.initialMacros
@@ -693,7 +695,7 @@ func (ix *Index) setFileOnce(uri string, text string) (touchedURIs []string, wri
 	}()
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	if ix.settings != settings {
+	if ix.settings != settings || (current != nil && !current(ix.astGen)) {
 		return nil, false
 	}
 	onStale, onIncludes = ix.onStale, ix.onIncludes

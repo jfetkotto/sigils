@@ -126,11 +126,14 @@ type Server struct {
 	macroDebounce time.Duration
 	macroDone     func()
 	// syncMu is held by whoever brings the index in line with the disk: a
-	// reading of the workspace, the watcher's batch, or refreshMacros. Without
+	// reading of the workspace, a watcher batch, a discard or refreshMacros. Without
 	// it one that had read a file, or listed it as stale, could write it after
 	// another had scanned a newer text or dropped it, and nothing would notice.
 	// A message handler must not take it, as a reading may take long.
 	syncMu sync.Mutex
+
+	// discards is guarded by mu and nil whenever no worker is running.
+	discards *discardWorker
 
 	// includerTimers holds, by includer URI, the rescan scheduleIncluder has
 	// waiting after an edit to a header it includes; guarded by mu.

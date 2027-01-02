@@ -62,6 +62,7 @@ func (s *Server) Initialize(glspCtx *glsp.Context, params *protocol.InitializePa
 	// Without cancelling the first run, its worker pool and its fsnotify
 	// watcher (one open fd per watched directory) leak for the life of the
 	// process: Shutdown can only ever cancel the newest.
+	s.cancelDiscardsLocked()
 	prevCancel := s.watchCancel
 	s.root = root
 	s.cfg = cfg
@@ -152,6 +153,7 @@ func (s *Server) Initialized(_ *glsp.Context, params *protocol.InitializedParams
 func (s *Server) Shutdown(_ *glsp.Context) error {
 	s.mu.Lock()
 	s.shutdownReceived = true
+	s.cancelDiscardsLocked()
 	cancel := s.watchCancel
 	if s.semTimer != nil {
 		s.semTimer.Stop()
@@ -262,7 +264,8 @@ func (s *Server) TextDocumentDidClose(_ *glsp.Context, params *protocol.DidClose
 	text := string(data)
 	if open && doc.Text != text {
 		s.publishDiagnostics(s.index.SetFile(uri, text))
-		s.rescanAfterDiscard(uri)
+		s.rescanIncluder(uri)
+		s.queueDiscard(uri)
 	} else {
 		s.rescanUnlessCurrent(uri, text)
 	}

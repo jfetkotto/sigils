@@ -20,7 +20,7 @@ const defaultIncluderDebounce = 150 * time.Millisecond
 // written (see sv.Index.SetFile), and the include resolver reads the header's
 // open buffer, so they follow the edit. It is one file, the earliest
 // includer, not every dependent: those catch up on save
-// (cascadeReindexDependents) or when the edit is discarded (rescanAfterDiscard).
+// (cascadeReindexDependents) or when the edit is discarded (queueDiscard).
 func (s *Server) scheduleIncluder(uri string) {
 	includer, ok := s.index.UnitIncluder(uri)
 	if !ok {
@@ -50,20 +50,6 @@ func (s *Server) scheduleIncluder(uri string) {
 	})
 }
 
-// rescanAfterDiscard undoes an unsaved edit in every file that may have
-// read it, even through another header. Leave the unit's first includer
-// until last so its scan supplies the header's diagnostics.
-func (s *Server) rescanAfterDiscard(uri string) {
-	first, _ := s.index.UnitIncluder(uri)
-	deps := s.index.Dependents(uri)
-	forEachParallel(context.Background(), len(deps), func(i int) {
-		if dep := deps[i]; dep != first && dep != uri {
-			s.reindexURI(dep)
-		}
-	})
-	s.rescanIncluder(uri)
-}
-
 // rescanIncluder scans again, at once, the file of the unit that includes
 // uri, dropping any rescan scheduleIncluder had waiting for it: after a
 // header is opened or closed, when what the includer reads of it changes
@@ -82,22 +68,47 @@ func (s *Server) rescanIncluder(uri string) {
 	s.rescanFile(includer, uri)
 }
 
-// rescanFile scans uri again from its open buffer, or from disk; header is
-// the file whose change prompted it, for the log.
+// The immediate scan and the edit timer cannot rely on syncMu. A watcher
+// batch or an edit may have won the race since we read the file. Let the
+// worker check the current includers again in that case.
 func (s *Server) rescanFile(uri, header string) {
-	if s.scanOpenBuffer(uri) {
+	gen := s.index.ASTGeneration()
+	if first, ok := s.index.UnitIncluder(header); !ok || first != uri {
 		return
 	}
-	path, err := uriToPath(uri)
-	if err != nil {
-		return
+	if _, ok := s.scanDependent(context.Background(), uri, true, &gen); !ok {
+		s.queueDiscard(header)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		s.log.Warningf("could not reread %s, which includes %s: %s", path, header, err)
-		return
+}
+
+// scanDependent reports whether it wrote a scan and whether the inputs
+// stayed current. The worker holds syncMu and can ignore unrelated writes
+// to the index, but an editor may still change or reopen any input.
+func (s *Server) scanDependent(ctx context.Context, uri string, force bool, gen *uint64) (written, current bool) {
+	rev := s.docs.Revision()
+	text, open := s.currentText(uri)
+	if !open {
+		path, err := uriToPath(uri)
+		if err != nil {
+			return false, true
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			s.log.Warningf("could not reread %s: %s", path, err)
+			return false, true
+		}
+		text = string(data)
 	}
-	s.publishDiagnostics(s.index.SetFile(uri, string(data)))
+	if !force && s.index.ScanIsCurrent(uri, text) {
+		return false, s.docs.Revision() == rev
+	}
+	touched, ok := s.index.SetFileIf(uri, text, func(now uint64) bool {
+		return ctx.Err() == nil && (gen == nil || now == *gen) && s.docs.Revision() == rev
+	})
+	if ok {
+		s.publishDiagnostics(touched)
+	}
+	return ok, ok
 }
 
 // openText is the text of the open editor buffer for the file at path, for

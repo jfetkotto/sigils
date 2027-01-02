@@ -19,8 +19,9 @@ type Document struct {
 // URI. It only supports full-document sync: ApplyFullChange replaces the
 // entire text rather than applying incremental edits.
 type Store struct {
-	mu   sync.RWMutex
-	docs map[URI]*Document
+	mu       sync.RWMutex
+	docs     map[URI]*Document
+	revision uint64
 }
 
 // NewStore returns an empty Store.
@@ -33,6 +34,7 @@ func NewStore() *Store {
 func (s *Store) Open(uri URI, languageID string, version int32, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.revision++
 	s.docs[uri] = &Document{URI: uri, LanguageID: languageID, Version: version, Text: text}
 }
 
@@ -40,7 +42,10 @@ func (s *Store) Open(uri URI, languageID string, version int32, text string) {
 func (s *Store) Close(uri URI) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.docs, uri)
+	if _, open := s.docs[uri]; open {
+		s.revision++
+		delete(s.docs, uri)
+	}
 }
 
 // ApplyFullChange replaces the document's text and version. It reports
@@ -54,6 +59,7 @@ func (s *Store) ApplyFullChange(uri URI, version int32, text string) bool {
 	if !ok {
 		return false
 	}
+	s.revision++
 	doc.Version = version
 	doc.Text = text
 	return true
@@ -79,4 +85,12 @@ func (s *Store) URIs() []URI {
 		out = append(out, uri)
 	}
 	return out
+}
+
+// Revision detects a change to any input of a background scan, including
+// an included document closed and reopened with the same client version.
+func (s *Store) Revision() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.revision
 }

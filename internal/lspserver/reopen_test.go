@@ -248,8 +248,14 @@ func TestCloseAfterFilelistChangeRescans(t *testing.T) {
 // A workspace re-read can scan every includer with an unsaved header.
 // Each file undefines EXTRA so it can only come from its own include.
 func TestCloseUnsavedHeaderRescansAllIncluders(t *testing.T) {
+	off := false
+	t.Run("unit", func(t *testing.T) { checkDiscardIncluders(t, workspace.Config{}) })
+	t.Run("separate", func(t *testing.T) { checkDiscardIncluders(t, workspace.Config{CarryMacros: &off}) })
+}
+
+func checkDiscardIncluders(t *testing.T, cfg workspace.Config) {
 	const b = "`include \"defs.svh\"\n`ifdef EXTRA\nmodule extra_b; endmodule\n`endif\n`undef EXTRA\n"
-	s, d, prev, uri := filelistServer(t, workspace.Config{}, map[string]string{
+	s, d, prev, uri := filelistServer(t, cfg, map[string]string{
 		"top.f":    "+incdir+.\na.sv\nb.sv\nc.sv\n",
 		"defs.svh": "",
 		"wrap.svh": "`include \"defs.svh\"\n",
@@ -268,6 +274,7 @@ func TestCloseUnsavedHeaderRescansAllIncluders(t *testing.T) {
 	}
 
 	closeDoc(t, s, uri("defs.svh"))
+	waitDiscards(t, s)
 	if _, ok := s.index.Lookup("buffer_only"); !ok {
 		t.Error("rescanning b.sv lost its unsaved changes")
 	}
