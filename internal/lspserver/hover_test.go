@@ -1105,3 +1105,38 @@ func TestHoverOnModportOfInterfaceArrayElement(t *testing.T) {
 		t.Fatalf("hover = %+v", h.Contents)
 	}
 }
+
+// A later typedef must not capture a use of an outer type, including
+// the type on the right of "typedef t t" (LRM 6.18).
+func TestLexicalTypeDeclarationOrder(t *testing.T) {
+	const uri = "file:///order.sv"
+	for _, tt := range []struct {
+		name, src       string
+		line, col, want int
+		decl            string
+	}{
+		{"outer", "typedef int t;\nmodule m;\n  t x;\n  typedef byte t;\nendmodule", 2, 2, 0, "typedef int t"},
+		{"dimension", "typedef int t;\nmodule m;\n  typedef byte t [$bits(t)];\nendmodule", 2, 24, 0, "typedef int t"},
+		{"aggregate member", "typedef int t;\nmodule m;\n  typedef struct { t f; } t;\nendmodule", 2, 19, 2, "typedef struct"},
+		{"same line", "typedef int t;\nclass C;\n  typedef t t;\nendclass", 2, 10, 0, "typedef int t"},
+		{"inner", "typedef int t;\nmodule m;\n  typedef byte t;\n  t x;\nendmodule", 3, 2, 2, "typedef byte t"},
+		{"import", "package p; typedef int t; endpackage\nimport p::*;\nmodule m;\n  t x;\n  typedef byte t;\nendmodule", 3, 2, 0, "typedef int t"},
+		{"later import", "package p; typedef int t; endpackage\npackage q; typedef byte t; endpackage\nimport p::*;\nmodule m;\n  t x;\n  import q::*;\nendmodule", 4, 2, 0, "typedef int t"},
+		{"class", "typedef int t;\nmodule m;\n  t x;\n  class t; endclass\nendmodule", 2, 2, 0, "typedef int t"},
+		{"type parameter", "typedef int t;\nmodule m;\n  t x;\n  localparam type t = byte;\nendmodule", 2, 2, 0, "typedef int t"},
+		{"fallback", "module m;\n  t x;\n  typedef byte t;\nendmodule", 1, 2, 2, "typedef byte t"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestServer()
+			openText(t, s, uri, tt.src)
+			got := definitionAt(t, s, uri, tt.line, tt.col)
+			if len(got) != 1 || int(got[0].Range.Start.Line) != tt.want {
+				t.Errorf("definition %v, want line %d", got, tt.want)
+			}
+			h := hoverAt(t, s, uri, tt.line, tt.col)
+			if h == nil || !strings.Contains(h.Contents.(protocol.MarkupContent).Value, tt.decl) {
+				t.Errorf("hover %v, want %q", h, tt.decl)
+			}
+		})
+	}
+}

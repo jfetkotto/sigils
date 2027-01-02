@@ -148,6 +148,7 @@ type Declaration struct {
 	// import). It's what distinguishes goto-declaration from
 	// goto-definition for those; everything else has no such split.
 	Prototype    bool
+	expanded     bool // macro positions cannot order a type against its uses
 	Name         string
 	Line         int // zero-based, matching LSP Position
 	Character    int // zero-based, start of Name
@@ -234,9 +235,10 @@ type Port struct {
 // container-ancestor walk resolveRefsLocked already does for name
 // shadowing, instead of needing a separate scope model.
 type importDecl struct {
-	Package string
-	Member  string // "*" for wildcard, or one specific imported name
-	Parent  int
+	Package         string
+	Line, Character int
+	Member          string // "*" for wildcard, or one specific imported name
+	Parent          int
 }
 
 // connectionSite records one named port connection or parameter override
@@ -505,7 +507,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 		}
 		for _, param := range n.Params {
 			appendDecl(buckets, uri, Declaration{
-				Kind: KindParameter, Name: param.Name,
+				Kind: KindParameter, Name: param.Name, expanded: param.Expansion != nil,
 				Line: param.Line, Character: param.Character,
 				EndLine: param.Line, EndCharacter: param.Character + UTF16Len(param.Name),
 				Parent: idx,
@@ -535,7 +537,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 
 	case *ast.Class:
 		idx := appendDecl(buckets, uri, Declaration{
-			Kind: KindClass, Name: n.Name,
+			Kind: KindClass, Name: n.Name, expanded: n.Expansion != nil,
 			Line: n.Line, Character: n.Character,
 			EndLine: n.EndLine, EndCharacter: n.EndCharacter,
 			Parent: parent, Extends: n.Extends,
@@ -601,20 +603,26 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 			}
 		}
 		td := Declaration{
-			Kind: KindTypedef, Name: n.Name,
+			Kind: KindTypedef, Name: n.Name, expanded: n.Expansion != nil,
 			Line: n.Line, Character: n.Character,
 			EndLine: n.Line, EndCharacter: n.Character + UTF16Len(n.Name),
 			Parent: parent,
 		}
+		var members []ast.Variable
 		switch u := n.Underlying.(type) {
 		case *ast.TypeAlias:
 			td.ext = &typedefExt{kind: TypedefAlias, aliasType: formatType(u.Type)}
 		case *ast.Enum:
 			td.ext = &typedefExt{kind: TypedefEnum, baseType: formatType(u.BaseType), enumMembers: enumLabels}
 		case *ast.Struct:
+			members = u.Members
 			td.ext = &typedefExt{kind: TypedefStruct, packed: u.Packed, fields: structUnionFields(u.Members)}
 		case *ast.Union:
+			members = u.Members
 			td.ext = &typedefExt{kind: TypedefUnion, packed: u.Packed, fields: structUnionFields(u.Members)}
+		}
+		if ext, ok := td.ext.(*typedefExt); ok {
+			ext.noteTypeBounds(n, members)
 		}
 		appendDecl(buckets, uri, td)
 
@@ -631,7 +639,7 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 
 	case *ast.Parameter:
 		appendDecl(buckets, uri, Declaration{
-			Kind: KindParameter, Name: n.Name,
+			Kind: KindParameter, Name: n.Name, expanded: n.Expansion != nil,
 			Line: n.Line, Character: n.Character,
 			EndLine: n.Line, EndCharacter: n.Character + UTF16Len(n.Name),
 			Parent: parent,
@@ -652,7 +660,11 @@ func addDecl(d ast.Decl, uri string, parent int, buckets map[string][]Declaratio
 		})
 
 	case *ast.Import:
-		impBuckets[uri] = append(impBuckets[uri], importDecl{Package: n.Package, Member: n.Member, Parent: parent})
+		imp := importDecl{Package: n.Package, Member: n.Member, Parent: parent}
+		if n.Expansion == nil {
+			imp.Line, imp.Character = n.Line, n.Character
+		}
+		impBuckets[uri] = append(impBuckets[uri], imp)
 
 	case *ast.Instantiation:
 		for _, inst := range n.Instances {
@@ -898,6 +910,27 @@ func exprText(e ast.Expr) string {
 		return ""
 	}
 	return ast.ExprString(e)
+}
+
+// noteTypeBounds records where lookup inside the typedef differs from
+// comparing the use with its name. Only positions in this file count.
+func (ext *typedefExt) noteTypeBounds(n *ast.Typedef, members []ast.Variable) {
+	if len(members) > 0 {
+		pos := members[0].Type.Pos()
+		if pos.File == n.File && pos.Expansion == nil {
+			ext.memberLine, ext.memberChar = pos.Line, pos.Character
+		}
+	}
+	for _, dim := range n.UnpackedDims {
+		for _, expr := range []ast.Expr{dim.LeftExpr, dim.RightExpr} {
+			if expr != nil {
+				pos := expr.Pos()
+				if pos.File == n.File && pos.Expansion == nil && before(ext.dimEndLine, ext.dimEndChar, pos.EndLine, pos.EndCharacter) {
+					ext.dimEndLine, ext.dimEndChar = pos.EndLine, pos.EndCharacter
+				}
+			}
+		}
+	}
 }
 
 // structUnionFields converts a struct/union typedef's member list for

@@ -19,6 +19,10 @@ type typedefExt struct {
 	enumMembers []string
 	packed      bool
 	fields      []Port
+	// Members of a struct or union see their enclosing type. The
+	// expressions in unpacked dimensions still see the outer type.
+	memberLine, memberChar int
+	dimEndLine, dimEndChar int
 }
 
 type enumMemberExt struct {
